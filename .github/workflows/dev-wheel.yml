@@ -16,13 +16,14 @@ name: Dev wheel
 #
 # Secrets (repository secrets, masked in logs):
 #   CORE_REPO_URL   https URL of the core repository, without .git
-#   CORE_TOKEN      GitLab project access token of the core project with
-#                   read_repository, read_package_registry and
-#                   write_package_registry
+#   CORE_TOKEN      GitLab deploy token of the core project, username
+#                   spectrafit-v2-build-core, scopes read_repository,
+#                   read_package_registry and write_package_registry
 #   CORE_PYPI_URL   the registry's PyPI upload URL (.../packages/pypi)
 #   INSIDER_REPO_URL, INSIDER_TOKEN   only for test: quick. https URL of the
-#                   insider repository (without .git) and a GitLab project
-#                   access token of that project with read_repository only.
+#                   insider repository (without .git) and a GitLab deploy
+#                   token of that project, username spectrafit-v2-build-insider,
+#                   scope read_repository only.
 #
 # test: quick runs insider's fast pytest set (the parallel pass of `poe test`
 # without coverage: not fuzz, replay, serial or nightly) at insider_ref
@@ -88,6 +89,8 @@ jobs:
       CORE_REPO_URL: ${{ secrets.CORE_REPO_URL }}
       CORE_TOKEN: ${{ secrets.CORE_TOKEN }}
       CORE_PYPI_URL: ${{ secrets.CORE_PYPI_URL }}
+      CORE_USER: spectrafit-v2-build-core
+      INSIDER_USER: spectrafit-v2-build-insider
       TEST: ${{ inputs.test }}
       INSIDER_REF: ${{ inputs.insider_ref }}
       INSIDER_REPO_URL: ${{ secrets.INSIDER_REPO_URL }}
@@ -117,7 +120,7 @@ jobs:
       - name: Fetch core at the SHA
         run: |
           set -euo pipefail
-          auth=$(printf 'oauth2:%s' "$CORE_TOKEN" | base64)
+          auth=$(printf '%s:%s' "$CORE_USER" "$CORE_TOKEN" | base64)
           echo "::add-mask::$auth"
           git init -q core
           cd core
@@ -145,7 +148,7 @@ jobs:
           set -euo pipefail
           index="${CORE_PYPI_URL%/}/simple/spectrafit-core/"
           page=$(mktemp)
-          status=$(curl --silent --show-error -u "oauth2:$CORE_TOKEN" -o "$page" -w '%{http_code}' "$index")
+          status=$(curl --silent --show-error -u "$CORE_USER:$CORE_TOKEN" -o "$page" -w '%{http_code}' "$index")
           case $status in
             200) ;;
             301|302|303|307|308|404) echo "registry has no spectrafit-core files yet (HTTP $status)"; exit 0 ;;
@@ -243,7 +246,7 @@ jobs:
       - name: Upload to the private registry
         run: |
           set -euo pipefail
-          UV_PUBLISH_USERNAME=oauth2 UV_PUBLISH_PASSWORD="$CORE_TOKEN" \
+          UV_PUBLISH_USERNAME=$CORE_USER UV_PUBLISH_PASSWORD="$CORE_TOKEN" \
             uv publish --publish-url "$CORE_PYPI_URL" dist/*.whl
           echo "uploaded $(basename dist/*.whl)"
 
@@ -251,7 +254,7 @@ jobs:
         if: inputs.test == 'quick'
         run: |
           set -euo pipefail
-          auth=$(printf 'oauth2:%s' "$INSIDER_TOKEN" | base64)
+          auth=$(printf '%s:%s' "$INSIDER_USER" "$INSIDER_TOKEN" | base64)
           echo "::add-mask::$auth"
           git init -q insider
           cd insider
@@ -265,7 +268,7 @@ jobs:
         working-directory: insider
         env:
           # insider's explicit core index, in case uv has to read it.
-          UV_INDEX_SPECTRAFIT_CORE_DEV_USERNAME: oauth2
+          UV_INDEX_SPECTRAFIT_CORE_DEV_USERNAME: spectrafit-v2-build-core
           UV_INDEX_SPECTRAFIT_CORE_DEV_PASSWORD: ${{ secrets.CORE_TOKEN }}
         run: |
           set -euo pipefail
