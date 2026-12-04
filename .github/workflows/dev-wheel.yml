@@ -1,8 +1,11 @@
-name: macOS dev wheel
+name: Dev wheel
 
-# Builds one CPython 3.13 macOS arm64 wheel of spectrafit-core at an exact
-# commit and uploads it to the private package registry, next to the Linux
-# wheel of the same version (built by scripts/dev_wheel_build.sh in core).
+# Builds CPython 3.13 dev wheels of spectrafit-core at an exact commit and
+# uploads them to the private package registry: macOS arm64 (native, on
+# macos-latest) and Linux x86_64 manylinux_2_28 (in the pinned PyO3 maturin
+# image that core's scripts/dev_wheel_build.sh uses, so both Linux paths
+# produce the same kind of wheel). `platforms` picks one or both; use a single
+# platform when the other wheel of that version is already in the registry.
 #
 # This repository is public and holds no core source. The source is fetched
 # at run time and never leaves the runner:
@@ -32,20 +35,33 @@ on:
         description: Dev version, e.g. 0.1.4.dev20261125183533
         required: true
         type: string
+      platforms:
+        description: Which wheels to build
+        required: true
+        default: both
+        type: choice
+        options: [both, macos, linux]
 
 permissions:
   contents: read
 
 concurrency:
-  group: macos-dev-wheel-${{ inputs.sha }}
+  group: dev-wheel-${{ inputs.sha }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Build ${{ inputs.version }} (macOS arm64, cp313)
-    runs-on: macos-latest
+    name: ${{ inputs.version }} ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.platforms == 'both' && '["macos","linux"]' || format('["{0}"]', inputs.platforms)) }}
+    runs-on: ${{ matrix.platform == 'macos' && 'macos-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     env:
+      PLATFORM: ${{ matrix.platform }}
+      # Same digest as core's scripts/dev_wheel_build.sh.
+      LINUX_IMAGE: ghcr.io/pyo3/maturin@sha256:1c897d72a79c083cdea8829662f7b28e7657cf5b0d7f44fb4231e55998cf52ed
       SHA: ${{ inputs.sha }}
       VERSION: ${{ inputs.version }}
       CORE_REPO_URL: ${{ secrets.CORE_REPO_URL }}
@@ -61,7 +77,12 @@ jobs:
           for v in CORE_REPO_URL CORE_TOKEN CORE_PYPI_URL; do
             [[ -n ${!v} ]] || { echo "::error::repository secret $v is not set"; exit 1; }
           done
-          [[ $(uname -m) == arm64 ]] || { echo "::error::runner is not arm64"; exit 1; }
+          case $PLATFORM in
+            macos) want_arch=arm64; echo "WHEEL_RE=macosx_[0-9_]+_arm64" >>"$GITHUB_ENV" ;;
+            linux) want_arch=x86_64; echo "WHEEL_RE=manylinux_2_28_x86_64" >>"$GITHUB_ENV" ;;
+            *) echo "::error::unknown platform $PLATFORM"; exit 1 ;;
+          esac
+          [[ $(uname -m) == "$want_arch" ]] || { echo "::error::runner is not $want_arch"; exit 1; }
 
       - name: Fetch core at the SHA
         run: |
@@ -78,7 +99,7 @@ jobs:
           git checkout -q --detach "$SHA"
           [[ $(git rev-parse HEAD) == "$SHA" ]] || { echo "::error::checkout is not $SHA"; exit 1; }
           ts=$(git show -s --format=%ct HEAD)
-          want="dev$(date -u -r "$ts" +%Y%m%d%H%M%S)"
+          want="dev$(python3 -I -c 'import sys,datetime; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y%m%d%H%M%S"))' "$ts")"
           [[ $VERSION == *."$want" ]] || { echo "::error::version suffix must be $want (UTC commit time of $SHA)"; exit 1; }
           echo "SOURCE_DATE_EPOCH=$ts" >>"$GITHUB_ENV"
           echo "commit: $SHA, version: $VERSION"
@@ -100,11 +121,11 @@ jobs:
             301|302|303|307|308|404) echo "registry has no spectrafit-core files yet (HTTP $status)"; exit 0 ;;
             *) echo "::error::registry index returned HTTP $status"; exit 1 ;;
           esac
-          if grep -Eq "spectrafit_core-${VERSION//./\\.}-cp313-cp313-macosx_[0-9_]+_arm64\.whl" "$page"; then
-            echo "::error::a macOS arm64 cp313 wheel of $VERSION is already in the registry"
+          if grep -Eq "spectrafit_core-${VERSION//./\\.}-cp313-cp313-${WHEEL_RE}\.whl" "$page"; then
+            echo "::error::a $PLATFORM cp313 wheel of $VERSION is already in the registry"
             exit 1
           fi
-          echo "registry: no macOS arm64 cp313 wheel of $VERSION yet"
+          echo "registry: no $PLATFORM cp313 wheel of $VERSION yet"
 
       - name: Set version and Source-Commit (this checkout only)
         working-directory: core
@@ -131,11 +152,34 @@ jobs:
           set -euo pipefail
           maturin=$(python3 -I -c 'import tomllib; d=tomllib.load(open("uv.lock","rb")); print(next(p["version"] for p in d["package"] if p["name"]=="maturin"))')
           echo "maturin $maturin (from core's uv.lock)"
-          uv python install -q 3.13
-          py=$(uv python find 3.13)
-          if ! SPECTRAFIT_CORE_SHA=$SHA uvx -q "maturin==$maturin" build --release --locked \
-              --interpreter "$py" --target aarch64-apple-darwin --out ../dist >../build.log 2>&1; then
-            echo "::error::maturin build failed ($(grep -c '^error' ../build.log || true) error lines; log not shown because it may quote source)"
+          mkdir -p ../dist
+          case $PLATFORM in
+            macos)
+              uv python install -q 3.13
+              py=$(uv python find 3.13)
+              build() {
+                SPECTRAFIT_CORE_SHA=$SHA uvx -q "maturin==$maturin" build --release --locked \
+                  --interpreter "$py" --target aarch64-apple-darwin --out ../dist
+              }
+              ;;
+            linux)
+              # The image's maturin is checked against uv.lock, as in core.
+              build() {
+                docker run --rm -e SPECTRAFIT_CORE_SHA="$SHA" -e SOURCE_DATE_EPOCH \
+                  -e OWNER="$(id -u):$(id -g)" -e WANT="$maturin" \
+                  -v "$PWD:/work" -v "$PWD/../dist:/dist" -w /work --entrypoint bash "$LINUX_IMAGE" -c '
+                    set -euo pipefail
+                    trap "chown -R \"\$OWNER\" /work/target /dist 2>/dev/null || true" EXIT
+                    got=$(maturin --version | cut -d" " -f2)
+                    [[ $got == "$WANT" ]] || { echo "image maturin $got != uv.lock $WANT" >&2; exit 3; }
+                    maturin build --release --locked --compatibility manylinux_2_28 \
+                      --interpreter /opt/python/cp313-cp313/bin/python --out /dist'
+              }
+              ;;
+          esac
+          if ! build >../build.log 2>&1; then
+            echo "::error::build failed ($(grep -c '^error' ../build.log || true) error lines; log not shown because it may quote source)"
+            grep -q 'image maturin' ../build.log && grep 'image maturin' ../build.log
             exit 1
           fi
           ls ../dist
@@ -143,7 +187,12 @@ jobs:
       - name: Check METADATA and the binary's core_sha
         run: |
           set -euo pipefail
-          wheel=$(ls dist/spectrafit_core-"$VERSION"-cp313-cp313-macosx_*_arm64.whl)
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          [[ ${#wheels[@]} == 1 ]] || { echo "::error::expected one wheel, got ${#wheels[@]}"; exit 1; }
+          wheel=${wheels[0]}
+          [[ $(basename "$wheel") =~ ^spectrafit_core-${VERSION//./\\.}-cp313-cp313-${WHEEL_RE}\.whl$ ]] ||
+            { echo "::error::unexpected wheel name $(basename "$wheel")"; exit 1; }
           python3 -I - "$wheel" "$VERSION" "$CORE_REPO_URL/-/commit/$SHA" <<'PY'
           import sys, zipfile
           wheel, version, url = sys.argv[1:4]
@@ -159,7 +208,7 @@ jobs:
           got=$(cd "$venv" && "$venv/bin/python" -I -c 'import json; from spectrafit_core import _core; print(json.loads(_core.capabilities())["core_sha"])')
           [[ $got == "$SHA" ]] || { echo "::error::binary core_sha $got differs from $SHA"; exit 1; }
           echo "core_sha: $got"
-          shasum -a 256 "$wheel"
+          python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest(), sys.argv[1])' "$wheel"
 
       - name: Upload to the private registry
         run: |
