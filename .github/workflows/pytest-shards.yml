@@ -16,10 +16,16 @@ name: Pytest shards
 #              counts-shard-<k>       plaintext integers and the sha256 of the
 #                                     collected id list (no ids)
 #              junit-shard-<k>.age    the JUnit sealed with age
-#            both kept 3 days
+#              coverage-shard-<k>.age with coverage=1 only: the coverage data
+#                                     file sealed with age (pytest runs with
+#                                     --cov --cov-report= --cov-fail-under=0
+#                                     instead of --no-cov; empty when the
+#                                     shard ran no tests)
+#            all kept 3 days
 #   summary  fails on a missing shard, shards that disagree on the collected
 #            count or digest, assigned counts that do not add up to the
-#            collected count, a missing sealed JUnit, any failure or error
+#            collected count, a missing sealed JUnit, with coverage=1 a
+#            missing sealed coverage file, any failure or error
 #
 # The run page shows dispatch inputs, so they are restricted to neutral forms:
 # insider_ref is main or a full commit SHA. The scripts read them from the
@@ -55,6 +61,11 @@ on:
         required: false
         default: ""
         type: string
+      coverage:
+        description: 1 collects coverage per shard (sealed), 0 runs with --no-cov
+        required: false
+        default: "0"
+        type: string
 
 permissions:
   contents: read
@@ -72,6 +83,7 @@ jobs:
       sha: ${{ steps.plan.outputs.sha }}
       shards: ${{ steps.plan.outputs.shards }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      coverage: ${{ steps.plan.outputs.coverage }}
     env:
       INSIDER_USER: spectrafit-v2-build-insider
       INSIDER_REPO_URL: ${{ secrets.INSIDER_REPO_URL }}
@@ -151,6 +163,15 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      - name: Upload the sealed coverage data
+        if: always() && needs.plan.outputs.coverage == '1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: coverage-shard-${{ matrix.shard }}.age
+          path: ${{ runner.temp }}/public/coverage-shard-${{ matrix.shard }}.age
+          if-no-files-found: error
+          retention-days: 3
+
       - name: Verdict
         run: scripts/shards/pytest.sh verdict
 
@@ -181,6 +202,14 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           pattern: junit-shard-*
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
+
+      - name: Download sealed coverage data
+        if: needs.plan.outputs.coverage == '1'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: coverage-shard-*
           path: ${{ runner.temp }}/shards
           merge-multiple: true
 

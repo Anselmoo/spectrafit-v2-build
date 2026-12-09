@@ -6,7 +6,8 @@ set -euo pipefail
 # Usage: pytest.sh plan|prepare|collect|run|seal|verdict|summary DIR|cleanup
 #
 #   plan     (plan job) read the inputs, resolve insider_ref to one commit SHA
-#            and set the outputs `sha`, `shards` and `matrix` ([0..SHARDS-1])
+#            and set the outputs `sha`, `shards`, `matrix` ([0..SHARDS-1]) and
+#            `coverage` (0 or 1)
 #   prepare  (shard job) fetch the downstream project at SHA into ./downstream
 #            and install it (see scripts/lib/downstream.sh; core_version, when
 #            given, replaces the lock's spectrafit-core)
@@ -17,25 +18,34 @@ set -euo pipefail
 #            saw the same list
 #   run      pytest @<args file> -m <marks>, serial (no -n), all output and the
 #            JUnit in the private directory; a shard with no ids runs nothing.
+#            With coverage=0 pytest runs with --no-cov; with coverage=1 with
+#            --cov --cov-report= --cov-fail-under=0 (the project's own cov
+#            options, no report, no total check per shard) and COVERAGE_FILE
+#            in the private directory; a shard with no ids gets an empty
+#            coverage file.
 #            Writes public/counts-shard-<k>.txt: format, shard, shards,
 #            collected, digest, assigned, tests, failures, errors, skipped,
 #            pytest_exit (integers, and the digest)
 #   seal     seal the JUnit to keys/results.age.pub as
-#            public/junit-shard-<k>.age; the plaintext is deleted
+#            public/junit-shard-<k>.age and, with coverage=1, the coverage
+#            data file as public/coverage-shard-<k>.age (an empty plaintext
+#            means the shard ran no tests); the plaintexts are deleted
 #   verdict  fail this shard on a failure, an error, a non-zero pytest exit or
 #            fewer tests run than assigned (after the uploads)
 #   summary DIR
 #            (summary job) check the downloaded counts files and sealed files
 #            in DIR with scripts/py/shard.py summary: fails on a missing shard,
 #            a disagreeing collected count or digest, assigned counts that do
-#            not add up, a missing sealed JUnit, any failure or error
+#            not add up, a missing sealed JUnit, with coverage=1 a missing
+#            sealed coverage file, any failure or error
 #   cleanup  remove ~/.netrc
 #
 # The public log carries counts and exit codes only. Test ids, messages,
 # tracebacks and install logs stay under $RUNNER_TEMP/private.
 # Environment: INSIDER_USER, INSIDER_REPO_URL, INSIDER_TOKEN, CORE_PYPI_URL,
 # CORE_READ_USER, CORE_READ_TOKEN; SHA and SHARD in the shard job; GITHUB_EVENT_PATH for the
-# inputs insider_ref, shards, marks, core_version.
+# inputs insider_ref, shards, marks, core_version, coverage (0 or 1, empty
+# means 0).
 # Exit codes: 0 success, 1 a failed check (::error:: line).
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -60,6 +70,21 @@ read_inputs() {
     CORE_VERSION=$(event_input core_version)
     [[ -z $CORE_VERSION ]] || is_dev_version "$CORE_VERSION" ||
         die "core_version must be empty or look like 0.1.4.dev20261125183533"
+    read_coverage_input
+}
+
+read_coverage_input() {
+    COVERAGE=$(event_input coverage)
+    COVERAGE=${COVERAGE:-0}
+    is_flag "$COVERAGE" || die "coverage must be 0 or 1"
+}
+
+cov_args() {
+    if [[ $COVERAGE == 1 ]]; then
+        printf '%s\n' --cov --cov-report= --cov-fail-under=0
+    else
+        printf '%s\n' --no-cov
+    fi
 }
 
 value_of() {
@@ -77,7 +102,8 @@ step_plan() {
     set_output sha "$FETCHED_SHA"
     set_output shards "$SHARDS"
     set_output matrix "$(matrix_json "$SHARDS")"
-    say "shards: $SHARDS, marks: $MARKS, core: ${CORE_VERSION:-from the lock}"
+    set_output coverage "$COVERAGE"
+    say "shards: $SHARDS, marks: $MARKS, core: ${CORE_VERSION:-from the lock}, coverage: $COVERAGE"
 }
 
 step_prepare() {
@@ -108,18 +134,24 @@ step_collect() {
 }
 
 step_run() {
-    local priv counts_file assigned rc=0 crc=0 counts
+    local priv counts_file assigned rc=0 crc=0 counts cov=() arg
     read_inputs
     check_shard_env
     priv=$(private_dir shard)
     counts_file="$(public_dir)/counts-shard-$SHARD.txt"
     assigned=$(value_of assigned "$priv/collect.part")
+    while IFS= read -r arg; do
+        cov+=("$arg")
+    done < <(cov_args)
     if [[ $assigned == 0 ]]; then
         counts=$'tests=0\nfailures=0\nerrors=0\nskipped=0'
         printf '<testsuites/>\n' >"$priv/junit.xml"
+        if [[ $COVERAGE == 1 ]]; then
+            : >"$priv/coverage.dat"
+        fi
     else
-        (cd downstream && run_quiet "$priv/pytest.log" \
-            uv run -q --no-sync pytest "@$priv/args.txt" -q -p no:cacheprovider --no-cov \
+        (cd downstream && run_quiet "$priv/pytest.log" env COVERAGE_FILE="$priv/coverage.dat" \
+            uv run -q --no-sync pytest "@$priv/args.txt" -q -p no:cacheprovider "${cov[@]}" \
             -m "$MARKS" --junitxml="$priv/junit.xml") || rc=$?
         counts=$(python3 -I "$py/junit_counts.py" "$priv/junit.xml") || crc=$?
         if [[ $crc != 0 ]]; then
@@ -142,6 +174,11 @@ step_seal() {
     [[ -f $priv/junit.xml ]] || die "shard $SHARD has no JUnit report to seal"
     seal "$priv/junit.xml" "$(public_dir)/junit-shard-$SHARD.age"
     say "shard $SHARD: JUnit sealed"
+    read_coverage_input
+    [[ $COVERAGE == 1 ]] || return 0
+    [[ -f $priv/coverage.dat ]] || die "shard $SHARD has no coverage data to seal"
+    seal "$priv/coverage.dat" "$(public_dir)/coverage-shard-$SHARD.age"
+    say "shard $SHARD: coverage sealed"
 }
 
 check_shard_env_light() {
@@ -162,12 +199,17 @@ step_verdict() {
 step_summary() {
     local dir=${1:-} k missing=0 rc=0
     read_common_inputs
+    read_coverage_input
     [[ -d $dir ]] || die "usage: pytest.sh summary DIR"
     python3 -I "$py/shard.py" summary "$dir" "$SHARDS" || rc=$?
     k=0
     while ((k < SHARDS)); do
         if [[ $(head -n 1 "$dir/junit-shard-$k.age" 2>/dev/null) != age-encryption.org/v1 ]]; then
             say "problem: shard $k: sealed JUnit missing"
+            missing=$((missing + 1))
+        fi
+        if [[ $COVERAGE == 1 && $(head -n 1 "$dir/coverage-shard-$k.age" 2>/dev/null) != age-encryption.org/v1 ]]; then
+            say "problem: shard $k: sealed coverage missing"
             missing=$((missing + 1))
         fi
         k=$((k + 1))

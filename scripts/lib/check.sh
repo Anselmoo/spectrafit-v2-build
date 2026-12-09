@@ -16,6 +16,7 @@ set -euo pipefail
 #                     parentheses only
 #   is_gate_name G    a gate name: a lowercase letter, then lowercase letters,
 #                     digits and "-"
+#   is_flag F         "0" or "1"
 #
 # Works with bash 3.2 (macOS runners).
 
@@ -50,4 +51,8 @@ is_marks() {
 
 is_gate_name() {
     [[ $1 =~ ^[a-z][a-z0-9-]*$ ]]
+}
+
+is_flag() {
+    [[ $1 == 0 || $1 == 1 ]]
 }
