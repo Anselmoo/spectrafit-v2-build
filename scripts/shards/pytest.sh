@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Steps of pytest-shards.yml: the downstream project's pytest set split into
+# SHARDS serial runs on separate runners, with public counts and sealed JUnit.
+#
+# Usage: pytest.sh plan|prepare|collect|run|seal|verdict|summary DIR|cleanup
+#
+#   plan     (plan job) read the inputs, resolve insider_ref to one commit SHA
+#            and set the outputs `sha`, `shards` and `matrix` ([0..SHARDS-1])
+#   prepare  (shard job) fetch the downstream project at SHA into ./downstream
+#            and install it (see scripts/lib/downstream.sh; core_version, when
+#            given, replaces the lock's spectrafit-core)
+#   collect  pytest --collect-only -q with the `marks` expression; the sorted
+#            ids, their count and sha256 digest; this shard's ids are those
+#            with sha256(id) mod SHARDS == SHARD, written as a pytest @file.
+#            Every shard collects for itself, and the summary checks that all
+#            saw the same list
+#   run      pytest @<args file> -m <marks>, serial (no -n), all output and the
+#            JUnit in the private directory; a shard with no ids runs nothing.
+#            Writes public/counts-shard-<k>.txt: format, shard, shards,
+#            collected, digest, assigned, tests, failures, errors, skipped,
+#            pytest_exit (integers, and the digest)
+#   seal     seal the JUnit to keys/results.age.pub as
+#            public/junit-shard-<k>.age; the plaintext is deleted
+#   verdict  fail this shard on a failure, an error, a non-zero pytest exit or
+#            fewer tests run than assigned (after the uploads)
+#   summary DIR
+#            (summary job) check the downloaded counts files and sealed files
+#            in DIR with scripts/py/shard.py summary: fails on a missing shard,
+#            a disagreeing collected count or digest, assigned counts that do
+#            not add up, a missing sealed JUnit, any failure or error
+#   cleanup  remove ~/.netrc
+#
+# The public log carries counts and exit codes only. Test ids, messages,
+# tracebacks and install logs stay under $RUNNER_TEMP/private.
+# Environment: INSIDER_USER, INSIDER_REPO_URL, INSIDER_TOKEN, CORE_PYPI_URL,
+# CORE_READ_USER, CORE_READ_TOKEN; SHA and SHARD in the shard job; GITHUB_EVENT_PATH for the
+# inputs insider_ref, shards, marks, core_version.
+# Exit codes: 0 success, 1 a failed check (::error:: line).
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=scripts/lib/log.sh
+. "$here/../lib/log.sh"
+# shellcheck source=scripts/lib/check.sh
+. "$here/../lib/check.sh"
+# shellcheck source=scripts/lib/git.sh
+. "$here/../lib/git.sh"
+# shellcheck source=scripts/lib/downstream.sh
+. "$here/../lib/downstream.sh"
+# shellcheck source=scripts/lib/shards.sh
+. "$here/../lib/shards.sh"
+# shellcheck source=scripts/lib/seal.sh
+. "$here/../lib/seal.sh"
+py="$here/../py"
+
+read_inputs() {
+    read_common_inputs
+    MARKS=$(event_input marks)
+    is_marks "$MARKS" || die "marks must be a pytest -m expression of words, spaces and parentheses"
+    CORE_VERSION=$(event_input core_version)
+    [[ -z $CORE_VERSION ]] || is_dev_version "$CORE_VERSION" ||
+        die "core_version must be empty or look like 0.1.4.dev20261125183533"
+}
+
+value_of() {
+    sed -n "s/^$1=//p" "$2"
+}
+
+step_plan() {
+    local cred
+    read_inputs
+    require_env INSIDER_REPO_URL INSIDER_TOKEN
+    recipient_check
+    cred=$(basic_auth "$INSIDER_USER" "$INSIDER_TOKEN")
+    mask "$cred"
+    fetch_ref "$(private_dir plan)/downstream" "$INSIDER_REPO_URL" "$cred" "$INSIDER_REF"
+    set_output sha "$FETCHED_SHA"
+    set_output shards "$SHARDS"
+    set_output matrix "$(matrix_json "$SHARDS")"
+    say "shards: $SHARDS, marks: $MARKS, core: ${CORE_VERSION:-from the lock}"
+}
+
+step_prepare() {
+    local cred
+    read_inputs
+    check_shard_env
+    require_env INSIDER_REPO_URL INSIDER_TOKEN
+    registry_netrc
+    cred=$(basic_auth "$INSIDER_USER" "$INSIDER_TOKEN")
+    mask "$cred"
+    fetch_at_sha downstream "$INSIDER_REPO_URL" "$cred" "$SHA"
+    install_downstream downstream "$CORE_VERSION" "$(private_dir shard)/install.log"
+    say "shard $SHARD of $SHARDS prepared"
+}
+
+step_collect() {
+    local priv rc=0
+    read_inputs
+    check_shard_env
+    priv=$(private_dir shard)
+    (cd downstream && run_quiet "$priv/collect.log" \
+        uv run -q --no-sync pytest --collect-only -q -p no:cacheprovider --no-cov -m "$MARKS") || rc=$?
+    [[ $rc == 0 ]] || die "collection failed (pytest exit $rc; output kept private)"
+    run_quiet "$priv/collect.part" python3 -I "$py/shard.py" ids "$priv/collect.log" "$priv/ids.txt" ||
+        die "the collection output could not be read (kept private)"
+    python3 -I "$py/shard.py" assign "$priv/ids.txt" "$SHARDS" "$SHARD" "$priv/args.txt" >>"$priv/collect.part"
+    say "shard $SHARD: collected $(value_of collected "$priv/collect.part"), assigned $(value_of assigned "$priv/collect.part")"
+}
+
+step_run() {
+    local priv counts_file assigned rc=0 crc=0 counts
+    read_inputs
+    check_shard_env
+    priv=$(private_dir shard)
+    counts_file="$(public_dir)/counts-shard-$SHARD.txt"
+    assigned=$(value_of assigned "$priv/collect.part")
+    if [[ $assigned == 0 ]]; then
+        counts=$'tests=0\nfailures=0\nerrors=0\nskipped=0'
+        printf '<testsuites/>\n' >"$priv/junit.xml"
+    else
+        (cd downstream && run_quiet "$priv/pytest.log" \
+            uv run -q --no-sync pytest "@$priv/args.txt" -q -p no:cacheprovider --no-cov \
+            -m "$MARKS" --junitxml="$priv/junit.xml") || rc=$?
+        counts=$(python3 -I "$py/junit_counts.py" "$priv/junit.xml") || crc=$?
+        if [[ $crc != 0 ]]; then
+            counts=$'tests=0\nfailures=0\nerrors=1\nskipped=0'
+            warn "shard $SHARD: pytest exited $rc without a JUnit report"
+        fi
+    fi
+    {
+        printf 'format=1\nshard=%s\nshards=%s\n' "$SHARD" "$SHARDS"
+        grep -E '^(collected|digest|assigned)=' "$priv/collect.part"
+        printf '%s\npytest_exit=%s\n' "$counts" "$rc"
+    } >"$counts_file"
+    say "shard $SHARD: $(grep -v '^digest=' "$counts_file" | tr '\n' ' ')"
+}
+
+step_seal() {
+    local priv
+    check_shard_env_light
+    priv=$(private_dir shard)
+    [[ -f $priv/junit.xml ]] || die "shard $SHARD has no JUnit report to seal"
+    seal "$priv/junit.xml" "$(public_dir)/junit-shard-$SHARD.age"
+    say "shard $SHARD: JUnit sealed"
+}
+
+check_shard_env_light() {
+    is_uint "${SHARD:-}" || die "shard index is not set"
+}
+
+step_verdict() {
+    local file
+    check_shard_env_light
+    file="$(public_dir)/counts-shard-$SHARD.txt"
+    [[ -f $file ]] || die "shard $SHARD wrote no counts"
+    if [[ $(value_of failures "$file") != 0 || $(value_of errors "$file") != 0 ||
+        $(value_of pytest_exit "$file") != 0 || $(value_of tests "$file") != "$(value_of assigned "$file")" ]]; then
+        die "shard $SHARD failed (counts above; test ids are only in the sealed JUnit)"
+    fi
+}
+
+step_summary() {
+    local dir=${1:-} k missing=0 rc=0
+    read_common_inputs
+    [[ -d $dir ]] || die "usage: pytest.sh summary DIR"
+    python3 -I "$py/shard.py" summary "$dir" "$SHARDS" || rc=$?
+    k=0
+    while ((k < SHARDS)); do
+        if [[ $(head -n 1 "$dir/junit-shard-$k.age" 2>/dev/null) != age-encryption.org/v1 ]]; then
+            say "problem: shard $k: sealed JUnit missing"
+            missing=$((missing + 1))
+        fi
+        k=$((k + 1))
+    done
+    summary "pytest shards: $SHARDS, see the summary job log for counts"
+    [[ $rc == 0 && $missing == 0 ]] || die "the shard run is incomplete or has failures (problems above)"
+}
+
+step_cleanup() {
+    rm -f "$HOME/.netrc"
+}
+
+case ${1:-} in
+    plan | prepare | collect | run | seal | verdict | cleanup) "step_$1" ;;
+    summary) step_summary "${2:-}" ;;
+    *) die "usage: pytest.sh plan|prepare|collect|run|seal|verdict|summary DIR|cleanup" ;;
+esac

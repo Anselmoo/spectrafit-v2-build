@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Stand-in for `uv run -q --no-sync pytest ...` in the shard tests; no real
+# project or pytest is involved.
+#
+# With --collect-only it prints the ids of $FAKE_IDS (one per line), an empty
+# line and the "N tests collected" footer, as pytest -q does. Otherwise it
+# reads the ids from the @file argument and writes a JUnit report to the
+# --junitxml path: one test case per id, a failure for ids containing
+# "boom"; it exits 1 when any test failed, else 0. Exits 2 when
+# $FAKE_COLLECT_FAIL is set during collection.
+
+ids_file=
+junit=
+collect=0
+for arg in "$@"; do
+    case $arg in
+        --collect-only) collect=1 ;;
+        @*) ids_file=${arg#@} ;;
+        --junitxml=*) junit=${arg#--junitxml=} ;;
+    esac
+done
+
+if ((collect)); then
+    [[ -z ${FAKE_COLLECT_FAIL:-} ]] || exit 2
+    cat "$FAKE_IDS"
+    printf '\n%s tests collected in 0.01s\n' "$(grep -c . "$FAKE_IDS")"
+    exit 0
+fi
+
+failed=0
+{
+    printf '<testsuites><testsuite name="pytest">\n'
+    while IFS= read -r id; do
+        if [[ $id == *boom* ]]; then
+            printf '<testcase classname="c" name="%s"><failure>trace</failure></testcase>\n' "$id"
+            failed=1
+        else
+            printf '<testcase classname="c" name="%s"/>\n' "$id"
+        fi
+    done <"$ids_file"
+    printf '</testsuite></testsuites>\n'
+} >"$junit"
+exit "$failed"

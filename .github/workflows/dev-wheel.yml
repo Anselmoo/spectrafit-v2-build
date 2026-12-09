@@ -10,7 +10,7 @@ name: Dev wheel
 # Triggers. A schedule (every 30 minutes, at minutes 17 and 47) builds the head
 # of core's `develop` branch, so a downstream CI never starts a build here: it
 # only waits for the wheel to appear in the registry. A scheduled run reads the
-# head with `git ls-remote` and the CORE_TOKEN deploy token (read only), derives
+# head with `git ls-remote` and the CORE_READ_TOKEN deploy token, derives
 # the version as below, builds both platforms and runs no downstream tests. When
 # both cp313 wheels of that version are already in the registry the run ends
 # successfully after the `resolve` job with nothing built; when only one is
@@ -27,16 +27,24 @@ name: Dev wheel
 #
 # This repository is public and holds no core source. The source is fetched
 # at run time and never leaves the runner:
-#   - compiler output goes to a log file that is never printed or uploaded
-#     (rustc warnings and panics quote source lines);
-#   - there are no artifacts and no caches;
+#   - compiler, install and pytest output go to files under $RUNNER_TEMP that
+#     are never printed or uploaded (rustc warnings and panics quote source
+#     lines);
+#   - there are no caches, and the only artifact is the quick tests' JUnit
+#     report, sealed with age to keys/results.age.pub (junit-quick-<platform>.age,
+#     3 days);
 #   - the wheel goes only to the private registry.
 #
 # Secrets (repository secrets, masked in logs):
 #   CORE_REPO_URL   https URL of the core repository, without .git
+#   CORE_READ_TOKEN GitLab deploy token of the core project, username
+#                   spectrafit-v2-build-core-read (CORE_READ_USER), scopes
+#                   read_repository and read_package_registry; every fetch of
+#                   core and every registry read and install uses it
 #   CORE_TOKEN      GitLab deploy token of the core project, username
-#                   spectrafit-v2-build-core, scopes read_repository,
-#                   read_package_registry and write_package_registry
+#                   spectrafit-v2-build-core, with write_package_registry;
+#                   only the env of the step "Upload to the private registry"
+#                   receives it (scripts/ci/check-tokens.sh enforces this)
 #   CORE_PYPI_URL   the registry's PyPI upload URL (.../packages/pypi)
 #   INSIDER_REPO_URL, INSIDER_TOKEN   only for test: quick. https URL of the
 #                   insider repository (without .git) and a GitLab deploy
@@ -52,8 +60,15 @@ name: Dev wheel
 # is installable. The job sets SF_EXTERNAL_CORE_BUILD=1 so that the downstream
 # project skips its checks that compare the installed core with its own lock
 # pin; they fail by construction here because this job installs another build
-# on purpose. Only the pass/fail counts and the ids of failing tests are
-# printed; tracebacks stay off the log because they quote source.
+# on purpose. Only the outcome counts and pytest's exit code are printed;
+# test ids, messages and tracebacks stay off the log because they may quote
+# source, and reach only the sealed JUnit artifact.
+#
+# The steps run scripts/dev-wheel/{resolve,build,quick-tests}.sh from a
+# checkout of this repository (credentials not persisted); each script's
+# header describes its steps. insider_ref is read from the event file by the
+# script and must be main or a full commit SHA, because the run page shows
+# dispatch inputs.
 #
 # The version is <base>.dev<YYYYMMDDHHMMSS> with the UTC commit time of the
 # SHA, so both wheels of one commit share one version. `version` is optional.
@@ -100,7 +115,7 @@ on:
         type: choice
         options: [quick, none]
       insider_ref:
-        description: Insider branch, tag or SHA for test quick
+        description: main or a full 40-character commit SHA of the downstream project, for test quick
         required: false
         default: main
         type: string
@@ -128,130 +143,29 @@ jobs:
       BASE_INPUT: ${{ inputs.base }}
       PLATFORMS_INPUT: ${{ inputs.platforms }}
       CORE_REPO_URL: ${{ secrets.CORE_REPO_URL }}
-      CORE_TOKEN: ${{ secrets.CORE_TOKEN }}
+      CORE_READ_TOKEN: ${{ secrets.CORE_READ_TOKEN }}
       CORE_PYPI_URL: ${{ secrets.CORE_PYPI_URL }}
-      CORE_USER: spectrafit-v2-build-core
+      CORE_READ_USER: spectrafit-v2-build-core-read
     steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Check inputs and secrets
-        run: |
-          set -euo pipefail
-          [[ $EVENT == schedule || $EVENT == workflow_dispatch ]] || { echo "::error::unexpected event $EVENT"; exit 1; }
-          if [[ $EVENT == workflow_dispatch ]]; then
-            [[ $SHA_INPUT =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be 40 lowercase hex characters"; exit 1; }
-            [[ -z $VERSION_INPUT || $VERSION_INPUT =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]{14}$ ]] || { echo "::error::version must be empty or look like 0.1.4.dev20261125183533"; exit 1; }
-            [[ -z $BASE_INPUT || $BASE_INPUT =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::base must be empty or look like 0.1.4"; exit 1; }
-          fi
-          need=(CORE_REPO_URL CORE_TOKEN CORE_PYPI_URL)
-          for v in "${need[@]}"; do
-            [[ -n ${!v} ]] || { echo "::error::repository secret $v is not set"; exit 1; }
-          done
-          auth=$(printf '%s:%s' "$CORE_USER" "$CORE_TOKEN" | base64)
-          echo "::add-mask::$auth"
-          echo "AUTH=$auth" >>"$GITHUB_ENV"
+        run: scripts/dev-wheel/resolve.sh inputs
 
       - name: Resolve the SHA
         id: sha
-        run: |
-          set -euo pipefail
-          if [[ $EVENT == schedule ]]; then
-            sha=$(git -c http.extraHeader="Authorization: Basic $AUTH" ls-remote "$CORE_REPO_URL.git" refs/heads/develop |
-              awk '$2 == "refs/heads/develop" { print $1 }')
-            [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read the head of develop (got '${sha:-nothing}')"; exit 1; }
-          else
-            sha=$SHA_INPUT
-          fi
-          echo "SHA=$sha" >>"$GITHUB_ENV"
-          echo "sha=$sha" >>"$GITHUB_OUTPUT"
-          echo "commit: $sha"
+        run: scripts/dev-wheel/resolve.sh sha
 
       - name: Fetch core at the SHA and resolve the version
         id: version
-        run: |
-          set -euo pipefail
-          git init -q core
-          cd core
-          git remote add origin "$CORE_REPO_URL.git"
-          # The token goes in a header for these commands only, never into
-          # the URL or .git/config.
-          git -c http.extraHeader="Authorization: Basic $AUTH" fetch -q --depth 1 origin "$SHA" ||
-            git -c http.extraHeader="Authorization: Basic $AUTH" fetch -q origin
-          git checkout -q --detach "$SHA"
-          [[ $(git rev-parse HEAD) == "$SHA" ]] || { echo "::error::checkout is not $SHA"; exit 1; }
-          ts=$(git show -s --format=%ct HEAD)
-          want="dev$(python3 -I -c 'import sys,datetime; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y%m%d%H%M%S"))' "$ts")"
-          if [[ -n $VERSION_INPUT ]]; then
-            [[ $VERSION_INPUT == *."$want" ]] || { echo "::error::version suffix must be $want (UTC commit time of $SHA)"; exit 1; }
-            version=$VERSION_INPUT
-            [[ -z $BASE_INPUT ]] || echo "::warning::base is ignored because version is given"
-          else
-            base=$(python3 -I - "$BASE_INPUT" <<'PY'
-          import re, sys, tomllib
-          override = sys.argv[1]
-          if override:
-              print(override)
-              sys.exit(0)
-          v = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
-          m = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(\.dev[0-9]*)?(\+.*)?", v)
-          if m is None:
-              sys.exit("unsupported [project].version: " + v)
-          x, y, z = (int(g) for g in m.group(1, 2, 3))
-          print(f"{x}.{y}.{z if m.group(4) else z + 1}")
-          PY
-            )
-            version=$base.$want
-          fi
-          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]{14}$ ]] || { echo "::error::resolved version $version is malformed"; exit 1; }
-          echo "VERSION=$version" >>"$GITHUB_ENV"
-          echo "version=$version" >>"$GITHUB_OUTPUT"
-          echo "version: $version"
-          printf 'commit: %s\n\nversion: %s\n' "$SHA" "$version" >>"$GITHUB_STEP_SUMMARY"
+        run: scripts/dev-wheel/resolve.sh version
 
       - name: Select the platforms missing in the registry
         id: platforms
-        run: |
-          set -euo pipefail
-          if [[ $EVENT == schedule ]]; then
-            wanted=(macos linux)
-          else
-            case ${PLATFORMS_INPUT:-both} in
-              both) wanted=(macos linux) ;;
-              macos|linux) wanted=("$PLATFORMS_INPUT") ;;
-              *) echo "::error::unknown platforms $PLATFORMS_INPUT"; exit 1 ;;
-            esac
-          fi
-          index="${CORE_PYPI_URL%/}/simple/spectrafit-core/"
-          page=$(mktemp)
-          status=$(curl --silent --show-error -u "$CORE_USER:$CORE_TOKEN" -o "$page" -w '%{http_code}' "$index")
-          case $status in
-            200) ;;
-            301|302|303|307|308|404) echo "registry has no spectrafit-core files yet (HTTP $status)"; : >"$page" ;;
-            *) echo "::error::registry index returned HTTP $status"; exit 1 ;;
-          esac
-          missing=()
-          present=()
-          for p in "${wanted[@]}"; do
-            case $p in
-              macos) re='macosx_[0-9_]+_arm64' ;;
-              linux) re='manylinux_2_28_x86_64' ;;
-            esac
-            if grep -Eq "spectrafit_core-${VERSION//./\\.}-cp313-cp313-${re}\.whl" "$page"; then
-              present+=("$p")
-            else
-              missing+=("$p")
-            fi
-          done
-          if [[ $EVENT != schedule && ${#present[@]} -gt 0 ]]; then
-            echo "::error::a cp313 wheel of $VERSION is already in the registry for: ${present[*]} (choose platforms accordingly)"
-            exit 1
-          fi
-          json=$(python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1:], separators=(",", ":")))' "${missing[@]}")
-          echo "platforms=$json" >>"$GITHUB_OUTPUT"
-          if [[ ${#missing[@]} -eq 0 ]]; then
-            echo "registry: all wheels of $VERSION are present, nothing to build"
-            printf 'registry: all wheels present, nothing to build\n' >>"$GITHUB_STEP_SUMMARY"
-          else
-            echo "registry: to build for $VERSION: ${missing[*]}"
-          fi
+        run: scripts/dev-wheel/resolve.sh platforms
 
   build:
     name: ${{ needs.resolve.outputs.version }} ${{ matrix.platform }}
@@ -270,46 +184,21 @@ jobs:
       SHA: ${{ needs.resolve.outputs.sha }}
       VERSION: ${{ needs.resolve.outputs.version }}
       CORE_REPO_URL: ${{ secrets.CORE_REPO_URL }}
-      CORE_TOKEN: ${{ secrets.CORE_TOKEN }}
+      CORE_READ_TOKEN: ${{ secrets.CORE_READ_TOKEN }}
       CORE_PYPI_URL: ${{ secrets.CORE_PYPI_URL }}
-      CORE_USER: spectrafit-v2-build-core
+      CORE_READ_USER: spectrafit-v2-build-core-read
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Check inputs and secrets
-        run: |
-          set -euo pipefail
-          [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the resolve job published no valid sha"; exit 1; }
-          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]{14}$ ]] || { echo "::error::the resolve job published no valid version"; exit 1; }
-          need=(CORE_REPO_URL CORE_TOKEN CORE_PYPI_URL)
-          for v in "${need[@]}"; do
-            [[ -n ${!v} ]] || { echo "::error::repository secret $v is not set"; exit 1; }
-          done
-          case $PLATFORM in
-            macos) want_arch=arm64; echo "WHEEL_RE=macosx_[0-9_]+_arm64" >>"$GITHUB_ENV" ;;
-            linux) want_arch=x86_64; echo "WHEEL_RE=manylinux_2_28_x86_64" >>"$GITHUB_ENV" ;;
-            *) echo "::error::unknown platform $PLATFORM"; exit 1 ;;
-          esac
-          [[ $(uname -m) == "$want_arch" ]] || { echo "::error::runner is not $want_arch"; exit 1; }
+        run: scripts/dev-wheel/build.sh check
 
       - name: Fetch core at the SHA
-        run: |
-          set -euo pipefail
-          auth=$(printf '%s:%s' "$CORE_USER" "$CORE_TOKEN" | base64)
-          echo "::add-mask::$auth"
-          git init -q core
-          cd core
-          git remote add origin "$CORE_REPO_URL.git"
-          # The token goes in a header for these commands only, never into
-          # the URL or .git/config.
-          git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 origin "$SHA" ||
-            git -c http.extraHeader="Authorization: Basic $auth" fetch -q origin
-          git checkout -q --detach "$SHA"
-          [[ $(git rev-parse HEAD) == "$SHA" ]] || { echo "::error::checkout is not $SHA"; exit 1; }
-          ts=$(git show -s --format=%ct HEAD)
-          want="dev$(python3 -I -c 'import sys,datetime; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y%m%d%H%M%S"))' "$ts")"
-          [[ $VERSION == *."$want" ]] || { echo "::error::version suffix must be $want (UTC commit time of $SHA)"; exit 1; }
-          echo "SOURCE_DATE_EPOCH=$ts" >>"$GITHUB_ENV"
-          echo "commit: $SHA, version: $VERSION"
+        run: scripts/dev-wheel/build.sh fetch
 
       - name: Set up uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10
@@ -317,94 +206,19 @@ jobs:
           enable-cache: false
 
       - name: Set version and Source-Commit (this checkout only)
-        working-directory: core
-        run: |
-          set -euo pipefail
-          python3 -I - "$VERSION" "$CORE_REPO_URL/-/commit/$SHA" <<'PY'
-          import re, sys, tomllib
-          version, url = sys.argv[1:3]
-          text = open("pyproject.toml").read()
-          text, n = re.subn(r'(?m)^version = "[^"]*"$', f'version = "{version}"', text, count=1)
-          assert n == 1, "no version line"
-          text, n = re.subn(r'(?m)^\[project\.urls\]$', f'[project.urls]\nSource-Commit = "{url}"', text, count=1)
-          assert n == 1, "no [project.urls] table"
-          open("pyproject.toml", "w").write(text)
-          data = tomllib.loads(text)
-          assert data["project"]["version"] == version
-          assert data["project"]["urls"]["Source-Commit"] == url
-          PY
-          echo "pyproject.toml: version and Source-Commit set"
+        run: scripts/dev-wheel/build.sh pyproject
 
       - name: Build wheel (output kept off the log)
-        working-directory: core
-        run: |
-          set -euo pipefail
-          maturin=$(python3 -I -c 'import tomllib; d=tomllib.load(open("uv.lock","rb")); print(next(p["version"] for p in d["package"] if p["name"]=="maturin"))')
-          echo "maturin $maturin (from core's uv.lock)"
-          mkdir -p ../dist
-          case $PLATFORM in
-            macos)
-              uv python install -q 3.13
-              py=$(uv python find 3.13)
-              build() {
-                SPECTRAFIT_CORE_SHA=$SHA uvx -q "maturin==$maturin" build --release --locked \
-                  --interpreter "$py" --target aarch64-apple-darwin --out ../dist
-              }
-              ;;
-            linux)
-              # The image's maturin is checked against uv.lock, as in core.
-              build() {
-                docker run --rm -e SPECTRAFIT_CORE_SHA="$SHA" -e SOURCE_DATE_EPOCH \
-                  -e OWNER="$(id -u):$(id -g)" -e WANT="$maturin" \
-                  -v "$PWD:/work" -v "$PWD/../dist:/dist" -w /work --entrypoint bash "$LINUX_IMAGE" -c '
-                    set -euo pipefail
-                    trap "chown -R \"\$OWNER\" /work/target /dist 2>/dev/null || true" EXIT
-                    got=$(maturin --version | cut -d" " -f2)
-                    [[ $got == "$WANT" ]] || { echo "image maturin $got != uv.lock $WANT" >&2; exit 3; }
-                    maturin build --release --locked --compatibility manylinux_2_28 \
-                      --interpreter /opt/python/cp313-cp313/bin/python --out /dist'
-              }
-              ;;
-          esac
-          if ! build >../build.log 2>&1; then
-            echo "::error::build failed ($(grep -c '^error' ../build.log || true) error lines; log not shown because it may quote source)"
-            grep -q 'image maturin' ../build.log && grep 'image maturin' ../build.log
-            exit 1
-          fi
-          ls ../dist
+        run: scripts/dev-wheel/build.sh wheel
 
       - name: Check METADATA and the binary's core_sha
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          wheels=(dist/*.whl)
-          [[ ${#wheels[@]} == 1 ]] || { echo "::error::expected one wheel, got ${#wheels[@]}"; exit 1; }
-          wheel=${wheels[0]}
-          [[ $(basename "$wheel") =~ ^spectrafit_core-${VERSION//./\\.}-cp313-cp313-${WHEEL_RE}\.whl$ ]] ||
-            { echo "::error::unexpected wheel name $(basename "$wheel")"; exit 1; }
-          python3 -I - "$wheel" "$VERSION" "$CORE_REPO_URL/-/commit/$SHA" <<'PY'
-          import sys, zipfile
-          wheel, version, url = sys.argv[1:4]
-          with zipfile.ZipFile(wheel) as zf:
-              meta = zf.read(next(n for n in zf.namelist() if n.endswith(".dist-info/METADATA"))).decode()
-          lines = meta.splitlines()
-          assert f"Version: {version}" in lines, "METADATA version"
-          assert f"Project-URL: Source-Commit, {url}" in lines, "METADATA Source-Commit"
-          PY
-          venv=$(mktemp -d)
-          uv venv -q --python 3.13 "$venv"
-          uv pip install -q --python "$venv/bin/python" "$wheel"
-          got=$(cd "$venv" && "$venv/bin/python" -I -c 'import json; from spectrafit_core import _core; print(json.loads(_core.capabilities())["core_sha"])')
-          [[ $got == "$SHA" ]] || { echo "::error::binary core_sha $got differs from $SHA"; exit 1; }
-          echo "core_sha: $got"
-          python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest(), sys.argv[1])' "$wheel"
+        run: scripts/dev-wheel/build.sh verify
 
       - name: Upload to the private registry
-        run: |
-          set -euo pipefail
-          UV_PUBLISH_USERNAME=$CORE_USER UV_PUBLISH_PASSWORD="$CORE_TOKEN" \
-            uv publish --publish-url "$CORE_PYPI_URL" dist/*.whl
-          echo "uploaded $(basename dist/*.whl)"
+        env:
+          CORE_USER: spectrafit-v2-build-core
+          CORE_TOKEN: ${{ secrets.CORE_TOKEN }}
+        run: scripts/dev-wheel/build.sh upload
 
   quick-tests:
     name: downstream quick tests ${{ needs.resolve.outputs.version }} ${{ matrix.platform }}
@@ -417,96 +231,58 @@ jobs:
     runs-on: ${{ matrix.platform == 'macos' && 'macos-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     env:
+      PLATFORM: ${{ matrix.platform }}
       SHA: ${{ needs.resolve.outputs.sha }}
       VERSION: ${{ needs.resolve.outputs.version }}
       CORE_PYPI_URL: ${{ secrets.CORE_PYPI_URL }}
-      CORE_TOKEN: ${{ secrets.CORE_TOKEN }}
+      CORE_READ_TOKEN: ${{ secrets.CORE_READ_TOKEN }}
+      CORE_READ_USER: spectrafit-v2-build-core-read
       INSIDER_USER: spectrafit-v2-build-insider
-      INSIDER_REF: ${{ inputs.insider_ref }}
       INSIDER_REPO_URL: ${{ secrets.INSIDER_REPO_URL }}
       INSIDER_TOKEN: ${{ secrets.INSIDER_TOKEN }}
       # The registry index for both the downstream project's explicit core
       # index and the wheel install below.
-      UV_INDEX_SPECTRAFIT_CORE_DEV_USERNAME: spectrafit-v2-build-core
-      UV_INDEX_SPECTRAFIT_CORE_DEV_PASSWORD: ${{ secrets.CORE_TOKEN }}
+      UV_INDEX_SPECTRAFIT_CORE_DEV_USERNAME: spectrafit-v2-build-core-read
+      UV_INDEX_SPECTRAFIT_CORE_DEV_PASSWORD: ${{ secrets.CORE_READ_TOKEN }}
     steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Check inputs and secrets
-        run: |
-          set -euo pipefail
-          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]{14}$ ]] || { echo "::error::the build job published no valid version"; exit 1; }
-          [[ $INSIDER_REF =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::insider_ref has unexpected characters"; exit 1; }
-          for v in CORE_PYPI_URL CORE_TOKEN INSIDER_REPO_URL INSIDER_TOKEN; do
-            [[ -n ${!v} ]] || { echo "::error::repository secret $v is not set"; exit 1; }
-          done
-          # uv reads registry credentials for --index-url from ~/.netrc.
-          host=$(python3 -I -c 'import sys,urllib.parse; print(urllib.parse.urlsplit(sys.argv[1]).hostname)' "$CORE_PYPI_URL")
-          umask 077
-          printf 'machine %s\nlogin spectrafit-v2-build-core\npassword %s\n' "$host" "$CORE_TOKEN" >"$HOME/.netrc"
+        run: scripts/dev-wheel/quick-tests.sh check
 
       - name: Set up uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10
         with:
           enable-cache: false
 
+      - name: Install age
+        run: scripts/ci/install-age.sh
+
       - name: Fetch the downstream project at insider_ref
-        run: |
-          set -euo pipefail
-          auth=$(printf '%s:%s' "$INSIDER_USER" "$INSIDER_TOKEN" | base64)
-          echo "::add-mask::$auth"
-          git init -q downstream
-          cd downstream
-          git remote add origin "$INSIDER_REPO_URL.git"
-          git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 origin "$INSIDER_REF"
-          git checkout -q --detach FETCH_HEAD
-          echo "downstream: $(git rev-parse HEAD)"
+        run: scripts/dev-wheel/quick-tests.sh fetch
 
       - name: Install the downstream project with the built wheel
-        working-directory: downstream
-        run: |
-          set -euo pipefail
-          # Everything from its lock except spectrafit-core, which is
-          # replaced by the wheel this run built (its lock pin may name
-          # another version, or one with no wheel for this platform).
-          uv sync -q --locked --python 3.13 --no-install-package spectrafit-core >../install.log 2>&1 ||
-            { echo "::error::uv sync of the downstream project failed (log kept off the public log)"; exit 1; }
-          uv pip install -q --python .venv/bin/python --no-deps --no-cache \
-            --index-url "${CORE_PYPI_URL%/}/simple" --only-binary :all: "spectrafit-core==$VERSION"
-          got=$(.venv/bin/python -I -c 'import json; from spectrafit_core import _core; print(json.loads(_core.capabilities())["core_sha"])')
-          [[ $got == "$SHA" ]] || { echo "::error::installed core_sha $got differs from $SHA"; exit 1; }
-          echo "core_sha: $got"
+        run: scripts/dev-wheel/quick-tests.sh install
 
-      - name: Quick tests (counts and failing ids only)
-        working-directory: downstream
-        env:
-          SF_EXTERNAL_CORE_BUILD: "1"
-        run: |
-          set -euo pipefail
-          rc=0
-          uv run -q --no-sync pytest -n auto -q --tb=no -rN -p no:cacheprovider --no-cov \
-            -m 'not fuzz and not replay and not serial and not nightly' \
-            --junitxml=../junit.xml >../pytest.log 2>&1 || rc=$?
-          python3 -I - ../junit.xml "$rc" <<'PY2'
-          import sys, xml.etree.ElementTree as ET
-          path, rc = sys.argv[1], int(sys.argv[2])
-          try:
-              root = ET.parse(path).getroot()
-          except (OSError, ET.ParseError):
-              print(f"::error::pytest exited {rc} without a JUnit report (collection or startup error)")
-              sys.exit(1)
-          suites = [root] if root.tag == "testsuite" else list(root)
-          tot = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "failures", "errors", "skipped")}
-          print("tests {tests}, failures {failures}, errors {errors}, skipped {skipped}".format(**tot))
-          bad = [f"{c.get('classname')}::{c.get('name')}" for c in root.iter("testcase")
-                 if c.find("failure") is not None or c.find("error") is not None]
-          for b in bad:
-              print(f"FAILED {b}")
-          if rc or bad:
-              print(f"::error::{len(bad)} failing tests (pytest exit {rc})")
-              sys.exit(1)
-          PY2
+      - name: Quick tests (counts only)
+        run: scripts/dev-wheel/quick-tests.sh run
+
+      - name: Seal the JUnit report
+        if: always()
+        run: scripts/dev-wheel/quick-tests.sh seal
+
+      - name: Upload the sealed JUnit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: junit-quick-${{ matrix.platform }}.age
+          path: ${{ runner.temp }}/public/junit-quick-${{ matrix.platform }}.age
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Remove registry credentials
         if: always()
-        run: |
-          set -euo pipefail
-          rm -f "$HOME/.netrc"
+        run: scripts/dev-wheel/quick-tests.sh cleanup
