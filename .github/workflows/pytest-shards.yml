@@ -1,0 +1,188 @@
+name: Pytest shards
+
+# Runs the downstream project's pytest set at one commit, split into `shards`
+# serial runs on separate GitHub-hosted runners, with nothing published that
+# relates to the private source. Steps are scripts/shards/pytest.sh; its header has the
+# details.
+#
+# Jobs:
+#   plan     resolves insider_ref to one commit SHA, so every shard tests the
+#            same commit, and builds the matrix 0..shards-1; it fails early
+#            when keys/results.age.pub is not a recipient
+#   shard    per k: install the project (its lock; core_version replaces
+#            spectrafit-core), collect with the same -m expression as every
+#            other shard, keep the ids with sha256(id) mod shards == k, run
+#            them serially, and upload
+#              counts-shard-<k>       plaintext integers and the sha256 of the
+#                                     collected id list (no ids)
+#              junit-shard-<k>.age    the JUnit sealed with age
+#            both kept 3 days
+#   summary  fails on a missing shard, shards that disagree on the collected
+#            count or digest, assigned counts that do not add up to the
+#            collected count, a missing sealed JUnit, any failure or error
+#
+# The run page shows dispatch inputs, so they are restricted to neutral forms:
+# insider_ref is main or a full commit SHA. The scripts read them from the
+# event file, so no input appears in a step header. Test ids, messages and
+# tracebacks exist only on the runner and inside the sealed JUnit; open it
+# with `age -d -i <identity> junit-shard-<k>.age` (see README.md).
+#
+# Secrets: INSIDER_REPO_URL, INSIDER_TOKEN (read_repository), CORE_PYPI_URL,
+# CORE_READ_TOKEN (read_repository, read_package_registry; user
+# spectrafit-v2-build-core-read), as in dev-wheel.yml. The registry write
+# token CORE_TOKEN is never used here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      insider_ref:
+        description: main or a full 40-character commit SHA of the downstream project
+        required: false
+        default: main
+        type: string
+      shards:
+        description: Number of shards (1 to 256)
+        required: true
+        default: "8"
+        type: string
+      marks:
+        description: pytest -m expression
+        required: true
+        default: not fuzz and not replay and not nightly
+        type: string
+      core_version:
+        description: Dev version of spectrafit-core to install instead of the lock's. Empty uses the lock
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pytest-shards-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      shards: ${{ steps.plan.outputs.shards }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    env:
+      INSIDER_USER: spectrafit-v2-build-insider
+      INSIDER_REPO_URL: ${{ secrets.INSIDER_REPO_URL }}
+      INSIDER_TOKEN: ${{ secrets.INSIDER_TOKEN }}
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the commit and plan the shards
+        id: plan
+        run: scripts/shards/pytest.sh plan
+
+  shard:
+    name: shard ${{ matrix.shard }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      SHA: ${{ needs.plan.outputs.sha }}
+      SHARD: ${{ matrix.shard }}
+      INSIDER_USER: spectrafit-v2-build-insider
+      INSIDER_REPO_URL: ${{ secrets.INSIDER_REPO_URL }}
+      INSIDER_TOKEN: ${{ secrets.INSIDER_TOKEN }}
+      CORE_PYPI_URL: ${{ secrets.CORE_PYPI_URL }}
+      CORE_READ_TOKEN: ${{ secrets.CORE_READ_TOKEN }}
+      CORE_READ_USER: spectrafit-v2-build-core-read
+      UV_INDEX_SPECTRAFIT_CORE_DEV_USERNAME: spectrafit-v2-build-core-read
+      UV_INDEX_SPECTRAFIT_CORE_DEV_PASSWORD: ${{ secrets.CORE_READ_TOKEN }}
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10
+        with:
+          enable-cache: false
+
+      - name: Install age
+        run: scripts/ci/install-age.sh
+
+      - name: Fetch and install the downstream project
+        run: scripts/shards/pytest.sh prepare
+
+      - name: Collect and assign tests
+        run: scripts/shards/pytest.sh collect
+
+      - name: Run this shard (counts only)
+        run: scripts/shards/pytest.sh run
+
+      - name: Seal the JUnit report
+        if: always()
+        run: scripts/shards/pytest.sh seal
+
+      - name: Upload counts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: counts-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/public/counts-shard-${{ matrix.shard }}.txt
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload the sealed JUnit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: junit-shard-${{ matrix.shard }}.age
+          path: ${{ runner.temp }}/public/junit-shard-${{ matrix.shard }}.age
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Verdict
+        run: scripts/shards/pytest.sh verdict
+
+      - name: Remove registry credentials
+        if: always()
+        run: scripts/shards/pytest.sh cleanup
+
+  summary:
+    name: summary
+    needs: [plan, shard]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download counts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: counts-shard-*
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
+
+      - name: Download sealed JUnit reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: junit-shard-*
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
+
+      - name: Check all shards
+        run: scripts/shards/pytest.sh summary "$RUNNER_TEMP/shards"
