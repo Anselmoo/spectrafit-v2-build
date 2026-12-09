@@ -1,6 +1,6 @@
 # spectrafit-v2-build
 
-Build-only repository. It holds a single manual workflow that compiles
+Build-only repository. It holds a single workflow that compiles
 macOS arm64 and Linux x86_64 development wheels of a private dependency at an exact commit and
 uploads them to a private package registry. No source code lives here, and the
 workflow keeps compiler output, artifacts and caches off this repository.
