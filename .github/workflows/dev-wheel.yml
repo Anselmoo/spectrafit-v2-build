@@ -7,6 +7,24 @@ name: Dev wheel
 # produce the same kind of wheel). `platforms` picks one or both; use a single
 # platform when the other wheel of that version is already in the registry.
 #
+# Triggers. A schedule (every 30 minutes, at minutes 17 and 47) builds the head
+# of core's `develop` branch, so a downstream CI never starts a build here: it
+# only waits for the wheel to appear in the registry. A scheduled run reads the
+# head with `git ls-remote` and the CORE_TOKEN deploy token (read only), derives
+# the version as below, builds both platforms and runs no downstream tests. When
+# both cp313 wheels of that version are already in the registry the run ends
+# successfully after the `resolve` job with nothing built; when only one is
+# there, only the missing one is built. workflow_dispatch takes the inputs
+# below; there a wheel already in the registry is an error. GitHub disables
+# scheduled workflows of a public repository after 60 days without repository
+# activity; re-enable the schedule in the Actions tab then. Schedules run only
+# from the default branch, and a run can start several minutes late.
+#
+# Jobs: `resolve` (SHA, version and the platforms still missing in the
+# registry; it fetches core only for pyproject.toml and the commit time),
+# `build` (one matrix leg per missing platform; skipped when none is missing)
+# and `quick-tests` (manual runs only).
+#
 # This repository is public and holds no core source. The source is fetched
 # at run time and never leaves the runner:
 #   - compiler output goes to a log file that is never printed or uploaded
@@ -39,7 +57,7 @@ name: Dev wheel
 #
 # The version is <base>.dev<YYYYMMDDHHMMSS> with the UTC commit time of the
 # SHA, so both wheels of one commit share one version. `version` is optional.
-# When it is empty, the build derives it after the fetch as a dev build of the
+# When it is empty, `resolve` derives it after the fetch as a dev build of the
 # next release: with [project].version of pyproject.toml at the SHA being a
 # release X.Y.Z, <base> is X.Y.(Z+1); with X.Y.Z.devN it is X.Y.Z (a local part
 # is ignored). Any other form (rc, a, b) fails. The optional `base` input
@@ -47,9 +65,12 @@ name: Dev wheel
 # the format and that the suffix is the commit time, and fails otherwise; `base`
 # is then ignored with a warning. The resolved version is a build job output
 # (used by the quick-tests job) and is written to the job summary as
-# `version: <value>`.
+# `version: <value>`. It is a `resolve` job output, which the build and
+# quick-tests jobs read.
 
 on:
+  schedule:
+    - cron: "17,47 * * * *"
   workflow_dispatch:
     inputs:
       sha:
@@ -88,63 +109,72 @@ permissions:
   contents: read
 
 concurrency:
-  group: dev-wheel-${{ inputs.sha }}
+  group: dev-wheel-${{ inputs.sha || 'schedule' }}
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: ${{ inputs.version || inputs.sha }} ${{ matrix.platform }}
+  resolve:
+    name: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
-      version: ${{ steps.fetch.outputs.version }}
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(inputs.platforms == 'both' && '["macos","linux"]' || format('["{0}"]', inputs.platforms)) }}
-    runs-on: ${{ matrix.platform == 'macos' && 'macos-latest' || 'ubuntu-latest' }}
-    timeout-minutes: 60
+      sha: ${{ steps.sha.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+      platforms: ${{ steps.platforms.outputs.platforms }}
     env:
-      PLATFORM: ${{ matrix.platform }}
-      # Same digest as core's scripts/dev_wheel_build.sh.
-      LINUX_IMAGE: ghcr.io/pyo3/maturin@sha256:1c897d72a79c083cdea8829662f7b28e7657cf5b0d7f44fb4231e55998cf52ed
-      SHA: ${{ inputs.sha }}
+      EVENT: ${{ github.event_name }}
+      SHA_INPUT: ${{ inputs.sha }}
       VERSION_INPUT: ${{ inputs.version }}
       BASE_INPUT: ${{ inputs.base }}
+      PLATFORMS_INPUT: ${{ inputs.platforms }}
       CORE_REPO_URL: ${{ secrets.CORE_REPO_URL }}
       CORE_TOKEN: ${{ secrets.CORE_TOKEN }}
       CORE_PYPI_URL: ${{ secrets.CORE_PYPI_URL }}
       CORE_USER: spectrafit-v2-build-core
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - name: Check inputs and secrets
         run: |
           set -euo pipefail
-          [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be 40 lowercase hex characters"; exit 1; }
-          [[ -z $VERSION_INPUT || $VERSION_INPUT =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]{14}$ ]] || { echo "::error::version must be empty or look like 0.1.4.dev20261125183533"; exit 1; }
-          [[ -z $BASE_INPUT || $BASE_INPUT =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::base must be empty or look like 0.1.4"; exit 1; }
+          [[ $EVENT == schedule || $EVENT == workflow_dispatch ]] || { echo "::error::unexpected event $EVENT"; exit 1; }
+          if [[ $EVENT == workflow_dispatch ]]; then
+            [[ $SHA_INPUT =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be 40 lowercase hex characters"; exit 1; }
+            [[ -z $VERSION_INPUT || $VERSION_INPUT =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]{14}$ ]] || { echo "::error::version must be empty or look like 0.1.4.dev20261125183533"; exit 1; }
+            [[ -z $BASE_INPUT || $BASE_INPUT =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::base must be empty or look like 0.1.4"; exit 1; }
+          fi
           need=(CORE_REPO_URL CORE_TOKEN CORE_PYPI_URL)
           for v in "${need[@]}"; do
             [[ -n ${!v} ]] || { echo "::error::repository secret $v is not set"; exit 1; }
           done
-          case $PLATFORM in
-            macos) want_arch=arm64; echo "WHEEL_RE=macosx_[0-9_]+_arm64" >>"$GITHUB_ENV" ;;
-            linux) want_arch=x86_64; echo "WHEEL_RE=manylinux_2_28_x86_64" >>"$GITHUB_ENV" ;;
-            *) echo "::error::unknown platform $PLATFORM"; exit 1 ;;
-          esac
-          [[ $(uname -m) == "$want_arch" ]] || { echo "::error::runner is not $want_arch"; exit 1; }
-
-      - name: Fetch core at the SHA and resolve the version
-        id: fetch
-        run: |
-          set -euo pipefail
           auth=$(printf '%s:%s' "$CORE_USER" "$CORE_TOKEN" | base64)
           echo "::add-mask::$auth"
+          echo "AUTH=$auth" >>"$GITHUB_ENV"
+
+      - name: Resolve the SHA
+        id: sha
+        run: |
+          set -euo pipefail
+          if [[ $EVENT == schedule ]]; then
+            sha=$(git -c http.extraHeader="Authorization: Basic $AUTH" ls-remote "$CORE_REPO_URL.git" refs/heads/develop |
+              awk '$2 == "refs/heads/develop" { print $1 }')
+            [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not read the head of develop (got '${sha:-nothing}')"; exit 1; }
+          else
+            sha=$SHA_INPUT
+          fi
+          echo "SHA=$sha" >>"$GITHUB_ENV"
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          echo "commit: $sha"
+
+      - name: Fetch core at the SHA and resolve the version
+        id: version
+        run: |
+          set -euo pipefail
           git init -q core
           cd core
           git remote add origin "$CORE_REPO_URL.git"
           # The token goes in a header for these commands only, never into
           # the URL or .git/config.
-          git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 origin "$SHA" ||
-            git -c http.extraHeader="Authorization: Basic $auth" fetch -q origin
+          git -c http.extraHeader="Authorization: Basic $AUTH" fetch -q --depth 1 origin "$SHA" ||
+            git -c http.extraHeader="Authorization: Basic $AUTH" fetch -q origin
           git checkout -q --detach "$SHA"
           [[ $(git rev-parse HEAD) == "$SHA" ]] || { echo "::error::checkout is not $SHA"; exit 1; }
           ts=$(git show -s --format=%ct HEAD)
@@ -171,34 +201,120 @@ jobs:
             version=$base.$want
           fi
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]{14}$ ]] || { echo "::error::resolved version $version is malformed"; exit 1; }
-          echo "SOURCE_DATE_EPOCH=$ts" >>"$GITHUB_ENV"
           echo "VERSION=$version" >>"$GITHUB_ENV"
           echo "version=$version" >>"$GITHUB_OUTPUT"
-          echo "commit: $SHA, version: $version"
+          echo "version: $version"
           printf 'commit: %s\n\nversion: %s\n' "$SHA" "$version" >>"$GITHUB_STEP_SUMMARY"
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10
-        with:
-          enable-cache: false
-
-      - name: Refuse a wheel that is already in the registry
-        working-directory: core
+      - name: Select the platforms missing in the registry
+        id: platforms
         run: |
           set -euo pipefail
+          if [[ $EVENT == schedule ]]; then
+            wanted=(macos linux)
+          else
+            case ${PLATFORMS_INPUT:-both} in
+              both) wanted=(macos linux) ;;
+              macos|linux) wanted=("$PLATFORMS_INPUT") ;;
+              *) echo "::error::unknown platforms $PLATFORMS_INPUT"; exit 1 ;;
+            esac
+          fi
           index="${CORE_PYPI_URL%/}/simple/spectrafit-core/"
           page=$(mktemp)
           status=$(curl --silent --show-error -u "$CORE_USER:$CORE_TOKEN" -o "$page" -w '%{http_code}' "$index")
           case $status in
             200) ;;
-            301|302|303|307|308|404) echo "registry has no spectrafit-core files yet (HTTP $status)"; exit 0 ;;
+            301|302|303|307|308|404) echo "registry has no spectrafit-core files yet (HTTP $status)"; : >"$page" ;;
             *) echo "::error::registry index returned HTTP $status"; exit 1 ;;
           esac
-          if grep -Eq "spectrafit_core-${VERSION//./\\.}-cp313-cp313-${WHEEL_RE}\.whl" "$page"; then
-            echo "::error::a $PLATFORM cp313 wheel of $VERSION is already in the registry"
+          missing=()
+          present=()
+          for p in "${wanted[@]}"; do
+            case $p in
+              macos) re='macosx_[0-9_]+_arm64' ;;
+              linux) re='manylinux_2_28_x86_64' ;;
+            esac
+            if grep -Eq "spectrafit_core-${VERSION//./\\.}-cp313-cp313-${re}\.whl" "$page"; then
+              present+=("$p")
+            else
+              missing+=("$p")
+            fi
+          done
+          if [[ $EVENT != schedule && ${#present[@]} -gt 0 ]]; then
+            echo "::error::a cp313 wheel of $VERSION is already in the registry for: ${present[*]} (choose platforms accordingly)"
             exit 1
           fi
-          echo "registry: no $PLATFORM cp313 wheel of $VERSION yet"
+          json=$(python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1:], separators=(",", ":")))' "${missing[@]}")
+          echo "platforms=$json" >>"$GITHUB_OUTPUT"
+          if [[ ${#missing[@]} -eq 0 ]]; then
+            echo "registry: all wheels of $VERSION are present, nothing to build"
+            printf 'registry: all wheels present, nothing to build\n' >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "registry: to build for $VERSION: ${missing[*]}"
+          fi
+
+  build:
+    name: ${{ needs.resolve.outputs.version }} ${{ matrix.platform }}
+    needs: resolve
+    if: needs.resolve.outputs.platforms != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.resolve.outputs.platforms) }}
+    runs-on: ${{ matrix.platform == 'macos' && 'macos-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      # Same digest as core's scripts/dev_wheel_build.sh.
+      LINUX_IMAGE: ghcr.io/pyo3/maturin@sha256:1c897d72a79c083cdea8829662f7b28e7657cf5b0d7f44fb4231e55998cf52ed
+      SHA: ${{ needs.resolve.outputs.sha }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      CORE_REPO_URL: ${{ secrets.CORE_REPO_URL }}
+      CORE_TOKEN: ${{ secrets.CORE_TOKEN }}
+      CORE_PYPI_URL: ${{ secrets.CORE_PYPI_URL }}
+      CORE_USER: spectrafit-v2-build-core
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Check inputs and secrets
+        run: |
+          set -euo pipefail
+          [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the resolve job published no valid sha"; exit 1; }
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]{14}$ ]] || { echo "::error::the resolve job published no valid version"; exit 1; }
+          need=(CORE_REPO_URL CORE_TOKEN CORE_PYPI_URL)
+          for v in "${need[@]}"; do
+            [[ -n ${!v} ]] || { echo "::error::repository secret $v is not set"; exit 1; }
+          done
+          case $PLATFORM in
+            macos) want_arch=arm64; echo "WHEEL_RE=macosx_[0-9_]+_arm64" >>"$GITHUB_ENV" ;;
+            linux) want_arch=x86_64; echo "WHEEL_RE=manylinux_2_28_x86_64" >>"$GITHUB_ENV" ;;
+            *) echo "::error::unknown platform $PLATFORM"; exit 1 ;;
+          esac
+          [[ $(uname -m) == "$want_arch" ]] || { echo "::error::runner is not $want_arch"; exit 1; }
+
+      - name: Fetch core at the SHA
+        run: |
+          set -euo pipefail
+          auth=$(printf '%s:%s' "$CORE_USER" "$CORE_TOKEN" | base64)
+          echo "::add-mask::$auth"
+          git init -q core
+          cd core
+          git remote add origin "$CORE_REPO_URL.git"
+          # The token goes in a header for these commands only, never into
+          # the URL or .git/config.
+          git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 origin "$SHA" ||
+            git -c http.extraHeader="Authorization: Basic $auth" fetch -q origin
+          git checkout -q --detach "$SHA"
+          [[ $(git rev-parse HEAD) == "$SHA" ]] || { echo "::error::checkout is not $SHA"; exit 1; }
+          ts=$(git show -s --format=%ct HEAD)
+          want="dev$(python3 -I -c 'import sys,datetime; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y%m%d%H%M%S"))' "$ts")"
+          [[ $VERSION == *."$want" ]] || { echo "::error::version suffix must be $want (UTC commit time of $SHA)"; exit 1; }
+          echo "SOURCE_DATE_EPOCH=$ts" >>"$GITHUB_ENV"
+          echo "commit: $SHA, version: $VERSION"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10
+        with:
+          enable-cache: false
 
       - name: Set version and Source-Commit (this checkout only)
         working-directory: core
@@ -291,18 +407,18 @@ jobs:
           echo "uploaded $(basename dist/*.whl)"
 
   quick-tests:
-    name: downstream quick tests ${{ needs.build.outputs.version || inputs.sha }} ${{ matrix.platform }}
-    needs: build
+    name: downstream quick tests ${{ needs.resolve.outputs.version }} ${{ matrix.platform }}
+    needs: [resolve, build]
     if: inputs.test == 'quick'
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.platforms == 'both' && '["macos","linux"]' || format('["{0}"]', inputs.platforms)) }}
+        platform: ${{ fromJSON(needs.resolve.outputs.platforms) }}
     runs-on: ${{ matrix.platform == 'macos' && 'macos-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     env:
-      SHA: ${{ inputs.sha }}
-      VERSION: ${{ needs.build.outputs.version }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+      VERSION: ${{ needs.resolve.outputs.version }}
       CORE_PYPI_URL: ${{ secrets.CORE_PYPI_URL }}
       CORE_TOKEN: ${{ secrets.CORE_TOKEN }}
       INSIDER_USER: spectrafit-v2-build-insider
