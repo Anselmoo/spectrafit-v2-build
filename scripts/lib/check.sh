@@ -14,6 +14,8 @@ set -euo pipefail
 #                     directory form, neutral on the public run page
 #   is_marks M        a pytest -m expression: letters, digits, "_", spaces and
 #                     parentheses only
+#   is_gate_name G    a gate name: a lowercase letter, then lowercase letters,
+#                     digits and "-"
 #
 # Works with bash 3.2 (macOS runners).
 
@@ -44,4 +46,8 @@ is_run_dir() {
 is_marks() {
     local re='^[A-Za-z0-9_ ()]+$'
     [[ -n $1 && $1 =~ $re ]]
+}
+
+is_gate_name() {
+    [[ $1 =~ ^[a-z][a-z0-9-]*$ ]]
 }

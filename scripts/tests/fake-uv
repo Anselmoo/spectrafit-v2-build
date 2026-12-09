@@ -1,21 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Stand-in for `uv run -q --no-sync pytest ...` in the shard tests; no real
-# project or pytest is involved.
+# Stand-in for `uv run -q --no-sync pytest ...` in the shard tests and for
+# `uv run --locked poe ci-gate NAME` in the gate tests; no real project,
+# pytest or poe is involved.
+#
+# With `poe ci-gate NAME` it prints a private marker line with NAME, BASE_SHA,
+# UV_NO_SYNC and its arguments, and exits $FAKE_GATE_EXIT (default 0).
 #
 # With --collect-only it prints the ids of $FAKE_IDS (one per line), an empty
 # line and the "N tests collected" footer, as pytest -q does. Otherwise it
 # reads the ids from the @file argument and writes a JUnit report to the
 # --junitxml path: one test case per id, a failure for ids containing
 # "boom"; it exits 1 when any test failed, else 0. Exits 2 when
-# $FAKE_COLLECT_FAIL is set during collection.
+# $FAKE_COLLECT_FAIL is set during collection. When $FAKE_ARGS_LOG is set, a
+# test run appends its arguments to it, one line per run. With --cov it writes
+# a marker line to $COVERAGE_FILE.
+
+if [[ " $* " == *" poe ci-gate "* ]]; then
+    printf 'gate-private-marker gate=%s base=%s nosync=%s args=%s\n' \
+        "${*: -1}" "${BASE_SHA-unset}" "${UV_NO_SYNC:-}" "$*"
+    exit "${FAKE_GATE_EXIT:-0}"
+fi
 
 ids_file=
 junit=
 collect=0
+cov=0
 for arg in "$@"; do
     case $arg in
         --collect-only) collect=1 ;;
+        --cov) cov=1 ;;
         @*) ids_file=${arg#@} ;;
         --junitxml=*) junit=${arg#--junitxml=} ;;
     esac
@@ -26,6 +40,13 @@ if ((collect)); then
     cat "$FAKE_IDS"
     printf '\n%s tests collected in 0.01s\n' "$(grep -c . "$FAKE_IDS")"
     exit 0
+fi
+
+if [[ -n ${FAKE_ARGS_LOG:-} ]]; then
+    printf '%s\n' "$*" >>"$FAKE_ARGS_LOG"
+fi
+if ((cov)); then
+    printf 'coverage-private-marker\n' >"$COVERAGE_FILE"
 fi
 
 failed=0
