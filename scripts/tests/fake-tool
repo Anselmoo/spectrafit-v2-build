@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Stand-in for the system tools of the install tests (scripts/tests/install.bats),
+# linked under the name it replaces; no package, archive or download is real.
+#
+#   sudo CMD...   runs CMD
+#   apt-get ...   appends "apt-get ARGS" to $STUB_LOG, prints a private marker,
+#                 exits $FAKE_APT_EXIT (default 0)
+#   tesseract     --version prints a two-line version; --list-langs prints a
+#                 header with a private data path, $FAKE_LANG (default eng)
+#                 and osd
+#   curl ...      appends "curl" to $STUB_LOG and writes a private marker to
+#                 the -o file
+#   uname -s|-m   prints Linux, or $FAKE_UNAME_M (default x86_64)
+#   npm ...       appends "npm ARGS in PWD" to $STUB_LOG, prints a private
+#                 marker, exits $FAKE_NPM_EXIT (default 0)
+
+log() {
+    printf '%s\n' "$*" >>"$STUB_LOG"
+}
+
+fake_curl() {
+    log curl
+    while (($#)); do
+        if [[ $1 == -o ]]; then
+            printf 'private_marker_archive\n' >"$2"
+        fi
+        shift
+    done
+}
+
+fake_tesseract() {
+    case ${1:-} in
+        --version) printf 'tesseract 5.3.4\n leptonica-1.82.0\n' ;;
+        --list-langs) printf 'List of available languages in "/private_marker_data/" (2):\n%s\nosd\n' "${FAKE_LANG:-eng}" ;;
+    esac
+}
+
+case ${0##*/} in
+    sudo) exec "$@" ;;
+    apt-get)
+        log "apt-get $*"
+        printf 'private_marker_apt\n'
+        exit "${FAKE_APT_EXIT:-0}"
+        ;;
+    tesseract) fake_tesseract "$@" ;;
+    curl) fake_curl "$@" ;;
+    uname)
+        case ${1:-} in
+            -s) printf 'Linux\n' ;;
+            -m) printf '%s\n' "${FAKE_UNAME_M:-x86_64}" ;;
+        esac
+        ;;
+    npm)
+        log "npm $* in $PWD"
+        printf 'private_marker_npm\n'
+        exit "${FAKE_NPM_EXIT:-0}"
+        ;;
+    *) exit 127 ;;
+esac

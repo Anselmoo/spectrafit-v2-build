@@ -16,6 +16,11 @@ set -euo pipefail
 #                                 from the registry, and SF_EXTERNAL_CORE_BUILD=1
 #                                 is exported to later steps (the project then
 #                                 skips its checks against its own lock pin)
+#   install_node_modules DIR LOG  npm ci --ignore-scripts in DIR with output to
+#                                 LOG (no package runs code at install time),
+#                                 for the project's node-backed checks; dies
+#                                 when DIR has no package-lock.json or npm
+#                                 fails
 #   core_sha_of PYTHON            set CORE_SHA_FOUND to core_sha of the
 #                                 spectrafit-core binary PYTHON imports
 #                                 (run from an empty directory, stderr to a
@@ -47,6 +52,13 @@ install_downstream() {
         --index-url "${CORE_PYPI_URL%/}/simple" --only-binary :all: "spectrafit-core==$core") ||
         die "installing spectrafit-core $core from the registry failed (log kept off the public log)"
     set_env SF_EXTERNAL_CORE_BUILD 1
+}
+
+install_node_modules() {
+    local dir=$1 log=$2
+    [[ -f $dir/package-lock.json ]] || die "the downstream project has no package-lock.json"
+    (cd "$dir" && run_quiet "$log" npm ci --ignore-scripts --no-audit --no-fund) ||
+        die "npm ci of the downstream project failed (log kept off the public log)"
 }
 
 core_sha_of() {
