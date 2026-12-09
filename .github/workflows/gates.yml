@@ -1,0 +1,182 @@
+name: Gates
+
+# Runs named check gates of the downstream project at one commit, one
+# GitHub-hosted runner per gate, with nothing published that relates to the
+# private source. Steps are scripts/gates/gates.sh; its header has the details.
+#
+# Jobs:
+#   plan     resolves insider_ref to one commit SHA, so every gate checks the
+#            same commit, and builds the matrix from `gates`; it fails early
+#            when keys/results.age.pub is not a recipient
+#   gate     per name: install the project as the pytest shards do (its lock;
+#            core_version replaces spectrafit-core), add base_sha to the clone,
+#            set up Node (LTS), run `uv run --locked poe ci-gate <name>` in the
+#            project with BASE_SHA set, its output to a private log only, and
+#            upload
+#              gate-<name>            gate-<name>.txt: gate=<name>,
+#                                     exit=<int>, seconds=<int>
+#              log-gate-<name>.age    the log sealed with age
+#            both kept 3 days; the job fails when exit is not 0
+#   summary  fails on a missing or malformed gate file or any exit other than
+#            0; prints one line per gate and a verdict
+#
+# The run page shows dispatch inputs, so they are restricted to neutral forms:
+# insider_ref is main or a full commit SHA, base_sha empty or a full commit
+# SHA, gates up to 16 names of lowercase letters, digits and "-". The scripts
+# read them from the event file, so no input appears in a step header. Open a
+# log with `age -d -i <identity> log-gate-<name>.age` (see README.md).
+#
+# Secrets: INSIDER_REPO_URL, INSIDER_TOKEN (read_repository), CORE_PYPI_URL,
+# CORE_READ_TOKEN (read_repository, read_package_registry; user
+# spectrafit-v2-build-core-read), as in pytest-shards.yml. The registry write
+# token CORE_TOKEN is never used here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      insider_ref:
+        description: main or a full 40-character commit SHA of the downstream project
+        required: false
+        default: main
+        type: string
+      base_sha:
+        description: Empty or the full 40-character commit SHA of the merge base
+        required: false
+        default: ""
+        type: string
+      gates:
+        description: Space-separated gate names (at most 16)
+        required: true
+        default: lint ts release replay fuzz schemas golden
+        type: string
+      core_version:
+        description: Dev version of spectrafit-core to install instead of the lock's. Empty uses the lock
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gates-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    env:
+      INSIDER_USER: spectrafit-v2-build-insider
+      INSIDER_REPO_URL: ${{ secrets.INSIDER_REPO_URL }}
+      INSIDER_TOKEN: ${{ secrets.INSIDER_TOKEN }}
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the commit and plan the gates
+        id: plan
+        run: scripts/gates/gates.sh plan
+
+  gate:
+    name: gate ${{ matrix.gate }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SHA: ${{ needs.plan.outputs.sha }}
+      GATE: ${{ matrix.gate }}
+      INSIDER_USER: spectrafit-v2-build-insider
+      INSIDER_REPO_URL: ${{ secrets.INSIDER_REPO_URL }}
+      INSIDER_TOKEN: ${{ secrets.INSIDER_TOKEN }}
+      CORE_PYPI_URL: ${{ secrets.CORE_PYPI_URL }}
+      CORE_READ_TOKEN: ${{ secrets.CORE_READ_TOKEN }}
+      CORE_READ_USER: spectrafit-v2-build-core-read
+      UV_INDEX_SPECTRAFIT_CORE_DEV_USERNAME: spectrafit-v2-build-core-read
+      UV_INDEX_SPECTRAFIT_CORE_DEV_PASSWORD: ${{ secrets.CORE_READ_TOKEN }}
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10
+        with:
+          enable-cache: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+
+      - name: Install age
+        run: scripts/ci/install-age.sh
+
+      - name: Fetch and install the downstream project
+        run: scripts/gates/gates.sh prepare
+
+      - name: Run the gate (exit code only)
+        run: scripts/gates/gates.sh run
+
+      - name: Seal the log
+        if: always()
+        run: scripts/gates/gates.sh seal
+
+      - name: Upload the gate file
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: gate-${{ matrix.gate }}
+          path: ${{ runner.temp }}/public/gate-${{ matrix.gate }}.txt
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload the sealed log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: log-gate-${{ matrix.gate }}.age
+          path: ${{ runner.temp }}/public/log-gate-${{ matrix.gate }}.age
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Verdict
+        run: scripts/gates/gates.sh verdict
+
+      - name: Remove registry credentials
+        if: always()
+        run: scripts/gates/gates.sh cleanup
+
+  summary:
+    name: summary
+    needs: [plan, gate]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download gate files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: gate-*
+          path: ${{ runner.temp }}/gates
+          merge-multiple: true
+
+      - name: Check all gates
+        run: scripts/gates/gates.sh summary "$RUNNER_TEMP/gates"

@@ -15,6 +15,11 @@ set -euo pipefail
 #                             init DIR, fetch SHA (shallow, falling back to a
 #                             full fetch when the server refuses a SHA fetch)
 #                             and check it out detached; dies unless HEAD is SHA
+#   fetch_commit DIR AUTH SHA add the commit SHA to the clone in DIR (made by
+#                             fetch_at_sha) without checking it out: a
+#                             depth-1 fetch, falling back to a full fetch;
+#                             dies unless SHA is then a commit in DIR. Enough
+#                             for `git show SHA:FILE`, not for merge-base
 #   fetch_ref DIR URL AUTH REF
 #                             init DIR, shallow-fetch REF (branch, tag or SHA)
 #                             and check out FETCH_HEAD detached; sets
@@ -55,6 +60,15 @@ fetch_at_sha() {
         die "could not fetch the commit (details kept off the public log)"
     git -C "$dir" checkout -q --detach "$sha" 2>>"$log" || die "could not check out the commit"
     [[ $(git -C "$dir" rev-parse HEAD) == "$sha" ]] || die "checkout is not $sha"
+}
+
+fetch_commit() {
+    local dir=$1 cred=$2 sha=$3 log
+    log=$(_git_log)
+    _git_auth "$cred" -C "$dir" fetch -q --depth 1 origin "$sha" 2>>"$log" ||
+        _git_auth "$cred" -C "$dir" fetch -q origin 2>>"$log" ||
+        die "could not fetch the base commit (details kept off the public log)"
+    git -C "$dir" cat-file -e "$sha^{commit}" 2>>"$log" || die "the base commit is not in the fetched history"
 }
 
 fetch_ref() {

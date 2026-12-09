@@ -9,6 +9,7 @@ runner are encrypted to the owner's key (`keys/results.age.pub`).
 | `dev-wheel.yml` | development wheels, on a schedule and by hand |
 | `pytest-shards.yml` | a test suite split over parallel runners |
 | `run-shards.yml` | a batch of shard jobs, like a job array |
+| `gates.yml` | named check gates, one runner each |
 | `checks.yml` | shellcheck and bats for `scripts/` |
 
 Inputs and required secrets are documented in each workflow's header.

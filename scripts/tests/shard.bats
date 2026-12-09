@@ -2,7 +2,8 @@
 # Sharding of scripts/py/shard.py and scripts/shards/pytest.sh: collection
 # parsing, sha256 assignment, the summary checks, and an end-to-end run of
 # collect, run, seal, verdict and summary over three shards with a stub `uv`
-# (scripts/tests/fake-uv). All test ids are synthetic.
+# (scripts/tests/fake-uv), with and without coverage. All test ids are
+# synthetic.
 
 load helpers
 
@@ -141,9 +142,10 @@ end_to_end_setup() {
     export FAKE_IDS="$BATS_TEST_TMPDIR/fake-ids.txt"
     export SHA=0123456789abcdef0123456789abcdef01234567
     mkdir -p "$RUNNER_TEMP" "$BATS_TEST_TMPDIR/bin" "$BATS_TEST_TMPDIR/work/downstream"
-    ln -s "$ROOT/scripts/tests/fake-uv" "$BATS_TEST_TMPDIR/bin/uv"
+    ln -sf "$ROOT/scripts/tests/fake-uv" "$BATS_TEST_TMPDIR/bin/uv"
     export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
-    printf '{"inputs": {"insider_ref": "main", "shards": "3", "marks": "not slow", "core_version": ""}}' >"$GITHUB_EVENT_PATH"
+    printf '{"inputs": {"insider_ref": "main", "shards": "3", "marks": "not slow", "core_version": "", "coverage": "%s"}}' \
+        "${1:-}" >"$GITHUB_EVENT_PATH"
     for i in $(seq 1 12); do printf 't/x.py::test_%s\n' "$i"; done >"$FAKE_IDS"
 }
 
@@ -214,4 +216,79 @@ run_shard() {
     run env FAKE_COLLECT_FAIL=1 bash -c 'cd "$1" && SHARD=0 "$2/scripts/shards/pytest.sh" collect' _ "$BATS_TEST_TMPDIR/work" "$ROOT"
     [ "$status" -eq 1 ]
     [ "$output" = "::error::collection failed (pytest exit 2; output kept private)" ]
+}
+
+@test "coverage: a value other than empty, 0 or 1 is refused" {
+    mkdir -p "$BATS_TEST_TMPDIR/s"
+    for bad in 2 yes true " 1" 01; do
+        end_to_end_setup "$bad"
+        run "$ROOT/scripts/shards/pytest.sh" summary "$BATS_TEST_TMPDIR/s"
+        [ "$status" -eq 1 ]
+        [ "$output" = "::error::coverage must be 0 or 1" ]
+    done
+}
+
+@test "coverage 0 (and empty): pytest runs with --no-cov and nothing is sealed but the JUnit" {
+    command -v age >/dev/null || skip "age is not on PATH"
+    local c
+    for c in "" 0; do
+        rm -rf "${BATS_TEST_TMPDIR:?}/runner"
+        end_to_end_setup "$c"
+        export FAKE_ARGS_LOG="$BATS_TEST_TMPDIR/args-$c.log"
+        for k in 0 1 2; do
+            run run_shard "$k"
+            [ "$status" -eq 0 ]
+        done
+        [ "$(wc -l <"$FAKE_ARGS_LOG")" -ge 1 ]
+        run grep -vc -- ' -p no:cacheprovider --no-cov -m ' "$FAKE_ARGS_LOG"
+        [ "$output" = 0 ]
+        run grep -c -- '--cov[ =]' "$FAKE_ARGS_LOG"
+        [ "$output" = 0 ]
+        run ls "$RUNNER_TEMP/public"
+        [ "$output" = $'counts-shard-0.txt\ncounts-shard-1.txt\ncounts-shard-2.txt\njunit-shard-0.age\njunit-shard-1.age\njunit-shard-2.age' ]
+    done
+}
+
+@test "coverage 1: each shard seals its coverage data, the counts are unchanged" {
+    command -v age >/dev/null || skip "age is not on PATH"
+    end_to_end_setup 1
+    export FAKE_ARGS_LOG="$BATS_TEST_TMPDIR/args.log"
+    for k in 0 1 2; do
+        run run_shard "$k"
+        [ "$status" -eq 0 ]
+        [[ $output == *"shard $k: coverage sealed"* ]] || false
+    done
+    [ "$(wc -l <"$FAKE_ARGS_LOG")" -ge 1 ]
+    run grep -vc -- ' -p no:cacheprovider --cov --cov-report= --cov-fail-under=0 -m ' "$FAKE_ARGS_LOG"
+    [ "$output" = 0 ]
+    run grep -c -- '--no-cov' "$FAKE_ARGS_LOG"
+    [ "$output" = 0 ]
+    for k in 0 1 2; do
+        [ "$(head -n 1 "$RUNNER_TEMP/public/coverage-shard-$k.age")" = age-encryption.org/v1 ]
+        [ "$(cut -d= -f1 "$RUNNER_TEMP/public/counts-shard-$k.txt" | tr '\n' ' ')" = \
+            "format shard shards collected digest assigned tests failures errors skipped pytest_exit " ]
+    done
+    run grep -rl private-marker "$RUNNER_TEMP/public"
+    [ "$status" -eq 1 ]
+    [ -z "$(ls "$RUNNER_TEMP/private/shard"/coverage.dat 2>/dev/null)" ]
+    run "$ROOT/scripts/shards/pytest.sh" summary "$RUNNER_TEMP/public"
+    [ "$status" -eq 0 ]
+}
+
+@test "coverage 1: a shard with no ids seals an empty file; a missing one fails the summary" {
+    command -v age >/dev/null || skip "age is not on PATH"
+    end_to_end_setup 1
+    printf 't/x.py::test_1\n' >"$FAKE_IDS"
+    for k in 0 1 2; do
+        run run_shard "$k"
+        [ "$status" -eq 0 ]
+    done
+    run ls "$RUNNER_TEMP/public"
+    [ "$(printf '%s\n' "$output" | grep -c '^coverage-shard-[012]\.age$')" -eq 3 ]
+    run "$ROOT/scripts/shards/pytest.sh" summary "$RUNNER_TEMP/public"
+    [ "$status" -eq 0 ]
+    rm "$RUNNER_TEMP/public/coverage-shard-1.age"
+    run "$ROOT/scripts/shards/pytest.sh" summary "$RUNNER_TEMP/public"
+    [ "$status" -eq 1 ]
+    [[ $output == *"problem: shard 1: sealed coverage missing"* ]] || false
 }
