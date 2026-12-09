@@ -93,6 +93,7 @@ work_and_seal() {
     setup_run
     for bad in ../x runs/../x runs/A work/x runs/ runs/a/b; do
         printf '{"inputs": {"insider_ref": "main", "shard_dir": "%s", "shards": "3"}}' "$bad" >"$GITHUB_EVENT_PATH"
+        # shellcheck disable=SC2016 # $1 and $2 expand in the inner bash, not here
         run bash -c 'cd "$1" && SHARD=0 "$2/scripts/shards/worker.sh" work' _ "$BATS_TEST_TMPDIR/work" "$ROOT"
         [ "$status" -eq 1 ]
         [[ $output == *"shard_dir must look like runs/"* ]] || false

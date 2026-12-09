@@ -23,6 +23,7 @@ load helpers
 }
 
 @test "require_env names the missing variable" {
+    # shellcheck disable=SC2016 # $ROOT expands in the inner bash, not here
     run env -u NOPE bash -c '. "$ROOT/scripts/lib/log.sh"; require_env HOME NOPE'
     [ "$status" -eq 1 ]
     [ "$output" = "::error::NOPE is not set (repository secret or job environment)" ]

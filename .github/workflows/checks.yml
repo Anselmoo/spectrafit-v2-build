@@ -2,8 +2,8 @@ name: Checks
 
 # The repository's own gate: workflow logic lives in shell scripts under
 # scripts/ and is tested here. Every pull request and push runs
-# scripts/ci/checks.sh: `lint` (shellcheck on all scripts, python3 compile of
-# scripts/py, the token check) and `test` (bats on scripts/tests, bats-core
+# scripts/ci/checks.sh: `lint` (shellcheck v0.12.0 pinned by sha256 on all
+# scripts, python3 compile of scripts/py, the token check) and `test` (bats on scripts/tests, bats-core
 # and age pinned by sha256; the seal tests encrypt to keys/results.age.pub).
 # The bats leg runs on Linux and on macOS with /bin/bash 3.2, the bash of the
 # macOS build legs. Nothing private is fetched here; no
@@ -26,6 +26,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Install shellcheck
+        run: scripts/ci/install-shellcheck.sh
 
       - name: Lint
         run: scripts/ci/checks.sh lint

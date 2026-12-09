@@ -118,18 +118,18 @@ counts() {
     [ "$output" = "[0,1,2]" ]
     run in_lib log,check,shards matrix_json 1
     [ "$output" = "[0]" ]
-    export GITHUB_EVENT_PATH="$BATS_TEST_TMPDIR/e.json"
+    local event="$BATS_TEST_TMPDIR/e.json"
     for bad in 0 257 -1 x 08; do
-        printf '{"inputs": {"insider_ref": "main", "shards": "%s"}}' "$bad" >"$GITHUB_EVENT_PATH"
-        run in_lib log,check,shards read_common_inputs
+        printf '{"inputs": {"insider_ref": "main", "shards": "%s"}}' "$bad" >"$event"
+        GITHUB_EVENT_PATH=$event run in_lib log,check,shards read_common_inputs
         [ "$status" -eq 1 ]
     done
-    printf '{"inputs": {"insider_ref": "0123456789abcdef0123456789abcdef01234567", "shards": "256"}}' >"$GITHUB_EVENT_PATH"
-    run in_lib log,check,shards read_common_inputs
+    printf '{"inputs": {"insider_ref": "0123456789abcdef0123456789abcdef01234567", "shards": "256"}}' >"$event"
+    GITHUB_EVENT_PATH=$event run in_lib log,check,shards read_common_inputs
     [ "$status" -eq 0 ]
     [ -z "$output" ]
-    printf '{"inputs": {"insider_ref": "topic/x", "shards": "2"}}' >"$GITHUB_EVENT_PATH"
-    run in_lib log,check,shards read_common_inputs
+    printf '{"inputs": {"insider_ref": "topic/x", "shards": "2"}}' >"$event"
+    GITHUB_EVENT_PATH=$event run in_lib log,check,shards read_common_inputs
     [ "$status" -eq 1 ]
     [ "$output" = "::error::insider_ref must be main or a full 40-character commit SHA" ]
 }
@@ -210,6 +210,7 @@ run_shard() {
 
 @test "end to end: a collection error fails the shard with its exit code only" {
     end_to_end_setup
+    # shellcheck disable=SC2016 # $1 and $2 expand in the inner bash, not here
     run env FAKE_COLLECT_FAIL=1 bash -c 'cd "$1" && SHARD=0 "$2/scripts/shards/pytest.sh" collect' _ "$BATS_TEST_TMPDIR/work" "$ROOT"
     [ "$status" -eq 1 ]
     [ "$output" = "::error::collection failed (pytest exit 2; output kept private)" ]
