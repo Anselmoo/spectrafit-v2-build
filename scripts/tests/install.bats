@@ -84,6 +84,7 @@ run_bare() {
     local dir="$BATS_TEST_TMPDIR/downstream"
     mkdir -p "$dir"
     : >"$dir/package-lock.json"
+    dir=$(cd "$dir" && pwd)
     stub npm
     PATH="$STUBS:$PATH" run in_lib log,check,downstream install_node_modules "$dir" "$BATS_TEST_TMPDIR/npm.log"
     [ "$status" -eq 0 ]
