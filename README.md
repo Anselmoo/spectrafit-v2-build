@@ -11,3 +11,10 @@ the `pyproject.toml` version, or `base` if set, plus `.dev<UTC commit time>`)
 unless given, and shown in the job summary. Optionally run a quick test set
 against the new wheel. See the header of `.github/workflows/dev-wheel.yml` for
 the secrets it needs.
+
+Builds also start on their own: every 30 minutes the workflow reads the head
+of the dependency's development branch and builds the wheels that are missing,
+skipping versions already in the registry. A downstream CI starts no build
+here; it only waits for the wheel to appear in the registry. GitHub pauses
+scheduled workflows in a public repository after 60 days without activity;
+re-enable it in the Actions tab if that happens.
