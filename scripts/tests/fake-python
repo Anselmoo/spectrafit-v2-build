@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Stand-in for the downstream project's `.venv/bin/python -I -m <worker>
+# --shard-dir DIR` in the run-shards tests; no real worker is involved.
+#
+# Reads DIR from the arguments and SLURM_ARRAY_TASK_ID (k), and writes
+# DIR/result-<k>.json holding the shard file's content. When k equals
+# $FAKE_LOSE_SHARD it writes nothing, prints a line to stderr and exits 2.
+
+dir=
+while (($#)); do
+    case $1 in
+        --shard-dir) dir=$2; shift ;;
+    esac
+    shift
+done
+k=$SLURM_ARRAY_TASK_ID
+if [[ $k == "${FAKE_LOSE_SHARD:-}" ]]; then
+    echo "private detail on stderr" >&2
+    exit 2
+fi
+cat "$dir/shard-$k.json" >"$dir/result-$k.json"

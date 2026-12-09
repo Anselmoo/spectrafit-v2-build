@@ -1,0 +1,168 @@
+name: Run shards
+
+# Runs a committed batch of the downstream project as a Slurm-style array on
+# GitHub-hosted runners, one runner per shard: the batch path on public
+# runners, with nothing published that relates to the private source. Steps are scripts/shards/worker.sh; its
+# header has the details.
+#
+# Jobs:
+#   plan     resolves insider_ref to one commit SHA and checks the shard
+#            directory committed there: manifest.json must name `shards`
+#            shards and shard-<k>.json must exist for each k; it fails early
+#            when keys/results.age.pub is not a recipient
+#   shard    per k: install the project, run its batch worker with
+#            SLURM_ARRAY_TASK_ID=k and --shard-dir on a private copy, and
+#            upload
+#              status-shard-<k>       plaintext: worker exit code, result 0|1
+#              result-shard-<k>.age   result-<k>.json sealed with age
+#            both kept 3 days. A failed fit is a row of the result; only a
+#            shard without a result file (lost) fails
+#   summary  fails when any shard's sealed result is missing
+#
+# The run page shows dispatch inputs, so they are restricted to neutral forms:
+# insider_ref is main or a full commit SHA, shard_dir is runs/<name> with 1 to
+# 40 of a-z, 0-9 and -. The scripts read them from the event file. Open a
+# result with
+# `age -d -i <identity> result-shard-<k>.age` (see README.md).
+#
+# Secrets: INSIDER_REPO_URL, INSIDER_TOKEN (read_repository), CORE_PYPI_URL,
+# CORE_READ_TOKEN (read_repository, read_package_registry; user
+# spectrafit-v2-build-core-read), as in dev-wheel.yml. The registry write
+# token CORE_TOKEN is never used here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      insider_ref:
+        description: main or a full 40-character commit SHA of the downstream project
+        required: false
+        default: main
+        type: string
+      shard_dir:
+        description: Shard directory runs/<name> (a-z, 0-9, -; at most 40), committed at insider_ref
+        required: true
+        type: string
+      shards:
+        description: Number of shards; must equal manifest.json (1 to 256)
+        required: true
+        type: string
+      core_version:
+        description: Dev version of spectrafit-core to install instead of the lock's. Empty uses the lock
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: run-shards-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    env:
+      INSIDER_USER: spectrafit-v2-build-insider
+      INSIDER_REPO_URL: ${{ secrets.INSIDER_REPO_URL }}
+      INSIDER_TOKEN: ${{ secrets.INSIDER_TOKEN }}
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the commit and check the shard directory
+        id: plan
+        run: scripts/shards/worker.sh plan
+
+  shard:
+    name: shard ${{ matrix.shard }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SHA: ${{ needs.plan.outputs.sha }}
+      SHARD: ${{ matrix.shard }}
+      INSIDER_USER: spectrafit-v2-build-insider
+      INSIDER_REPO_URL: ${{ secrets.INSIDER_REPO_URL }}
+      INSIDER_TOKEN: ${{ secrets.INSIDER_TOKEN }}
+      CORE_PYPI_URL: ${{ secrets.CORE_PYPI_URL }}
+      CORE_READ_TOKEN: ${{ secrets.CORE_READ_TOKEN }}
+      CORE_READ_USER: spectrafit-v2-build-core-read
+      UV_INDEX_SPECTRAFIT_CORE_DEV_USERNAME: spectrafit-v2-build-core-read
+      UV_INDEX_SPECTRAFIT_CORE_DEV_PASSWORD: ${{ secrets.CORE_READ_TOKEN }}
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10
+        with:
+          enable-cache: false
+
+      - name: Install age
+        run: scripts/ci/install-age.sh
+
+      - name: Fetch and install the downstream project
+        run: scripts/shards/worker.sh prepare
+
+      - name: Run the worker for this shard
+        run: scripts/shards/worker.sh work
+
+      - name: Seal the result
+        run: scripts/shards/worker.sh seal
+
+      - name: Upload the status
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: status-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/public/status-shard-${{ matrix.shard }}.txt
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: Upload the sealed result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: result-shard-${{ matrix.shard }}.age
+          path: ${{ runner.temp }}/public/result-shard-${{ matrix.shard }}.age
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Remove registry credentials
+        if: always()
+        run: scripts/shards/worker.sh cleanup
+
+  summary:
+    name: summary
+    needs: [plan, shard]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download sealed results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: result-shard-*
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
+
+      - name: Check all shards
+        run: scripts/shards/worker.sh summary "$RUNNER_TEMP/shards"
