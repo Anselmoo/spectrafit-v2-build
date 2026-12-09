@@ -5,7 +5,9 @@ set -euo pipefail
 # pytest or poe is involved.
 #
 # With `poe ci-gate NAME` it prints a private marker line with NAME, BASE_SHA,
-# UV_NO_SYNC and its arguments, and exits $FAKE_GATE_EXIT (default 0).
+# UV_NO_SYNC and its arguments, appends a marker to each runner file
+# (GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, GITHUB_ENV, GITHUB_PATH) that is set,
+# and exits $FAKE_GATE_EXIT (default 0).
 #
 # With --collect-only it prints the ids of $FAKE_IDS (one per line), an empty
 # line and the "N tests collected" footer, as pytest -q does. Otherwise it
@@ -19,6 +21,11 @@ set -euo pipefail
 if [[ " $* " == *" poe ci-gate "* ]]; then
     printf 'gate-private-marker gate=%s base=%s nosync=%s args=%s\n' \
         "${*: -1}" "${BASE_SHA-unset}" "${UV_NO_SYNC:-}" "$*"
+    for f in "${GITHUB_STEP_SUMMARY:-}" "${GITHUB_OUTPUT:-}" "${GITHUB_ENV:-}" "${GITHUB_PATH:-}"; do
+        if [[ -n $f ]]; then
+            printf 'runner-file-private-marker=1\n' >>"$f"
+        fi
+    done
     exit "${FAKE_GATE_EXIT:-0}"
 fi
 

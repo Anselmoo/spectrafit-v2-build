@@ -15,7 +15,10 @@ set -euo pipefail
 #            BASE_SHA set to base_sha (may be empty); stdout and stderr go to
 #            a private log only. With core_version given, UV_NO_SYNC=1 is set
 #            as well, because `uv run --locked` would otherwise reinstall the
-#            lock's spectrafit-core over the requested one. Writes
+#            lock's spectrafit-core over the requested one. GITHUB_OUTPUT,
+#            GITHUB_ENV, GITHUB_PATH and GITHUB_STEP_SUMMARY point at private
+#            files for the command, so a CI-aware tool cannot write to the
+#            public run page or later steps. Writes
 #            public/gate-<GATE>.txt: gate=<GATE>, exit=<int>, seconds=<int>.
 #            Exits 0 whatever the gate's exit code (the verdict step fails)
 #   seal     seal the log to keys/results.age.pub as
@@ -25,7 +28,8 @@ set -euo pipefail
 #   summary DIR
 #            (summary job) read gate-<name>.txt for every requested gate in
 #            DIR, print one line per gate (name, exit, seconds) and a verdict;
-#            fails on a missing or malformed file or any exit other than 0
+#            fails on a missing or malformed file or any exit other than 0;
+#            an absent DIR (no gate uploaded anything) counts as empty
 #   cleanup  remove ~/.netrc
 #
 # The public log carries gate names, exit codes and durations only; the
@@ -82,11 +86,13 @@ step_prepare() {
 }
 
 step_run() {
-    local log start rc=0 envs
+    local priv log start rc=0 envs
     read_gate_inputs
     check_gate_env
-    log="$(private_dir gate)/gate.log"
-    envs=("BASE_SHA=$BASE_SHA")
+    priv=$(private_dir gate)
+    log="$priv/gate.log"
+    envs=("BASE_SHA=$BASE_SHA" "GITHUB_OUTPUT=$priv/output" "GITHUB_ENV=$priv/env"
+        "GITHUB_PATH=$priv/path" "GITHUB_STEP_SUMMARY=$priv/step-summary")
     if [[ -n $CORE_VERSION ]]; then
         envs+=(UV_NO_SYNC=1)
     fi
@@ -116,7 +122,7 @@ step_verdict() {
 step_summary() {
     local dir=${1:-} name rc problems=0
     read_gate_inputs
-    [[ -d $dir ]] || die "usage: gates.sh summary DIR"
+    [[ -n $dir ]] || die "usage: gates.sh summary DIR"
     for name in "${GATES[@]}"; do
         rc=0
         read_gate_file "$dir/gate-$name.txt" "$name" || rc=$?

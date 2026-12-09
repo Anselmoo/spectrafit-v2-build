@@ -163,6 +163,15 @@ summary_of() {
     [ "${lines[2]}" = "verdict: fail (1 of 2 gates)" ]
 }
 
+@test "summary: no downloaded directory at all reports every gate missing" {
+    event main "" "lint ts"
+    run summary_of
+    [ "$status" -eq 1 ]
+    [ "${lines[0]}" = "lint missing" ]
+    [ "${lines[1]}" = "ts missing" ]
+    [ "${lines[2]}" = "verdict: fail (2 of 2 gates)" ]
+}
+
 @test "summary: a nonzero exit fails" {
     mkdir "$BATS_TEST_TMPDIR/g"
     event main "" "lint ts"
@@ -178,6 +187,8 @@ gate_setup() {
     export RUNNER_TEMP="$BATS_TEST_TMPDIR/runner"
     export GITHUB_EVENT_PATH="$BATS_TEST_TMPDIR/e.json"
     export SHA=$SHA_A GATE=ts
+    export GITHUB_STEP_SUMMARY="$BATS_TEST_TMPDIR/summary.md" GITHUB_OUTPUT="$BATS_TEST_TMPDIR/out.txt"
+    export GITHUB_ENV="$BATS_TEST_TMPDIR/env.txt" GITHUB_PATH="$BATS_TEST_TMPDIR/path.txt"
     mkdir -p "$RUNNER_TEMP" "$BATS_TEST_TMPDIR/bin" "$BATS_TEST_TMPDIR/work/downstream"
     ln -s "$ROOT/scripts/tests/fake-uv" "$BATS_TEST_TMPDIR/bin/uv"
     export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
@@ -199,6 +210,9 @@ gate_step() {
     grep -Eqx 'seconds=(0|[1-9][0-9]*)' "$RUNNER_TEMP/public/gate-ts.txt"
     grep -qx "gate-private-marker gate=ts base=$SHA_B nosync= args=run --locked poe ci-gate ts" \
         "$RUNNER_TEMP/private/gate/gate.log"
+    run grep -qs private-marker "$GITHUB_STEP_SUMMARY" "$GITHUB_OUTPUT" "$GITHUB_ENV" "$GITHUB_PATH"
+    [ "$status" -ne 0 ]
+    [ "$(cat "$RUNNER_TEMP/private/gate/step-summary")" = runner-file-private-marker=1 ]
 }
 
 @test "run: an empty base_sha is passed as an empty BASE_SHA; core_version sets UV_NO_SYNC" {
