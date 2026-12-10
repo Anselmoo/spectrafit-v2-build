@@ -10,7 +10,9 @@ set -euo pipefail
 #            `coverage` (0 or 1)
 #   prepare  (shard job) fetch the downstream project at SHA into ./downstream
 #            and install it (see scripts/lib/downstream.sh; core_version, when
-#            given, replaces the lock's spectrafit-core)
+#            given, replaces the lock's spectrafit-core), then its node
+#            packages with npm ci --ignore-scripts (needs npm on PATH, see
+#            scripts/ci/install-node.sh)
 #   collect  pytest --collect-only -q with the `marks` expression; the sorted
 #            ids, their count and sha256 digest; this shard's ids are those
 #            with sha256(id) mod SHARDS == SHARD, written as a pytest @file.
@@ -116,6 +118,7 @@ step_prepare() {
     mask "$cred"
     fetch_at_sha downstream "$INSIDER_REPO_URL" "$cred" "$SHA"
     install_downstream downstream "$CORE_VERSION" "$(private_dir shard)/install.log"
+    install_node_modules downstream "$(private_dir shard)/npm.log"
     say "shard $SHARD of $SHARDS prepared"
 }
 
