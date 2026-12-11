@@ -271,6 +271,15 @@ no_private_markers() {
     grep -q private_marker_stdout "$RUNNER_TEMP/private/rust/test.log"
 }
 
+@test "rust: a single filter word reaches nextest as one exact-name filterset" {
+    check_setup
+    event "$SHA_A" linux rust "mod_a::tests::a_b"
+    run step rust
+    [ "$status" -eq 0 ]
+    grep -qx "cargo RUSTUP_TOOLCHAIN=stable nextest run --workspace --config-file $RUNNER_TEMP/private/rust/nextest.toml --profile core-check --no-fail-fast --no-tests=fail -E test(=mod_a::tests::a_b)" "$STUB_LOG"
+    no_private_markers
+}
+
 @test "rust: without a filter nextest gets no name arguments" {
     check_setup
     event "$SHA_A" linux rust
