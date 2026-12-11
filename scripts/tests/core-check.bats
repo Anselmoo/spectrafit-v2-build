@@ -83,12 +83,42 @@ print_inputs_of() {
 @test "inputs: rust_filter refuses anything beyond letters, digits, _, : and spaces" {
     local bad
     # shellcheck disable=SC2016 # a literal command substitution is the refused input
-    for bad in "-E all()" "a;b" "a*" "a.b" "a/b" 'a$(x)' "a-b" "a,b" "a'b" "a\\tb" "a\\nb"; do
+    for bad in "-E all()" "a;b" "a*" "a.b" "a/b" 'a$(x)' "a-b" "a,b" "a'b" "a\\tb" "a\\nb" \
+        "a|b" "a)" "a(" "a)|test(b" "a&b" "a=b" "a~b" "a#b" "a\\\"b" "a+b" "a!b"; do
         event "$SHA_A" both both "$bad"
         run inputs
         [ "$status" -eq 1 ]
         [ "$output" = "::error::rust_filter must be test names of letters, digits, _ and : separated by spaces" ]
     done
+}
+
+print_filter_args() {
+    local arg
+    read_core_check_inputs
+    for arg in ${RUST_FILTER_ARGS[@]+"${RUST_FILTER_ARGS[@]}"}; do
+        printf '[%s]\n' "$arg"
+    done
+    printf '%s\n' "${#RUST_FILTER_ARGS[@]}"
+}
+export -f print_filter_args
+
+filter_args_of() {
+    GITHUB_EVENT_PATH="$BATS_TEST_TMPDIR/e.json" in_lib log,check,core-check print_filter_args
+}
+
+@test "inputs: each rust_filter name becomes one exact-name nextest filterset" {
+    event "$SHA_A" linux rust "mod_a::tests::a_b"
+    run filter_args_of
+    [ "$status" -eq 0 ]
+    [ "$output" = $'[-E]\n[test(=mod_a::tests::a_b)]\n2' ]
+    event "$SHA_A" linux rust " mod_a::tests::a_b  c9 D_e "
+    run filter_args_of
+    [ "$status" -eq 0 ]
+    [ "$output" = $'[-E]\n[test(=mod_a::tests::a_b)]\n[-E]\n[test(=c9)]\n[-E]\n[test(=D_e)]\n6' ]
+    event "$SHA_A" linux rust
+    run filter_args_of
+    [ "$status" -eq 0 ]
+    [ "$output" = "0" ]
 }
 
 @test "inputs: rust_filter needs the rust suite and at most 32 names" {
@@ -181,6 +211,13 @@ no_private_markers() {
     [ "$status" -eq 0 ]
     [ "$output" = "core: $SHA_A; platforms: macos; suites: rust; rust filters: 1" ]
     [ "$(cat "$GITHUB_OUTPUT")" = $'sha='"$SHA_A"$'\nmatrix=["macos"]\nrust=1\npython=0' ]
+    : >"$GITHUB_OUTPUT"
+    event "$SHA_A" linux rust "mod_a::tests::secret_a secret_b secret_c"
+    run step plan
+    [ "$status" -eq 0 ]
+    [ "$output" = "core: $SHA_A; platforms: linux; suites: rust; rust filters: 3" ]
+    run grep -e secret_ -e 'test(' "$GITHUB_OUTPUT"
+    [ "$status" -eq 1 ]
 }
 
 @test "check: the plan's SHA, the platform and the runner architecture must agree" {
@@ -220,18 +257,27 @@ no_private_markers() {
     [ "$status" -eq 1 ]
 }
 
-@test "rust: the filter words reach nextest as separate arguments; output is counts only" {
+@test "rust: each filter word reaches nextest as an exact-name filterset; output is counts only" {
     check_setup
     event "$SHA_A" linux rust "mod_a::tests::first second_name"
     run step rust
     [ "$status" -eq 0 ]
     [ "$output" = "linux rust: tests=2 passed=2 failures=0 errors=0 skipped=0 exit=0 stage=test " ]
     grep -qx 'cargo RUSTUP_TOOLCHAIN=stable test --workspace --no-run' "$STUB_LOG"
-    grep -qx "cargo RUSTUP_TOOLCHAIN=stable nextest run --workspace --config-file $RUNNER_TEMP/private/rust/nextest.toml --profile core-check --no-fail-fast --no-tests=fail mod_a::tests::first second_name" "$STUB_LOG"
+    grep -qx "cargo RUSTUP_TOOLCHAIN=stable nextest run --workspace --config-file $RUNNER_TEMP/private/rust/nextest.toml --profile core-check --no-fail-fast --no-tests=fail -E test(=mod_a::tests::first) -E test(=second_name)" "$STUB_LOG"
     run ls "$RUNNER_TEMP/public"
     [ "$output" = counts-linux-rust.txt ]
     no_private_markers
     grep -q private_marker_stdout "$RUNNER_TEMP/private/rust/test.log"
+}
+
+@test "rust: a single filter word reaches nextest as one exact-name filterset" {
+    check_setup
+    event "$SHA_A" linux rust "mod_a::tests::a_b"
+    run step rust
+    [ "$status" -eq 0 ]
+    grep -qx "cargo RUSTUP_TOOLCHAIN=stable nextest run --workspace --config-file $RUNNER_TEMP/private/rust/nextest.toml --profile core-check --no-fail-fast --no-tests=fail -E test(=mod_a::tests::a_b)" "$STUB_LOG"
+    no_private_markers
 }
 
 @test "rust: without a filter nextest gets no name arguments" {
