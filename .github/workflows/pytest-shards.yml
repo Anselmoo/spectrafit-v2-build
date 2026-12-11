@@ -13,7 +13,8 @@ name: Pytest shards
 #            Node.js (scripts/ci/install-*.sh, each prints its version), install
 #            the project (its lock; core_version replaces spectrafit-core) and
 #            its node packages (npm ci --ignore-scripts), set SF_REQUIRE_OCR=1
-#            so the project fails an OCR check instead of skipping it,
+#            and SF_REQUIRE_KATEX=1 so the project fails an OCR or KaTeX check
+#            instead of skipping it,
 #            collect with the same -m expression as every
 #            other shard, keep the ids with sha256(id) mod shards == k, run
 #            them serially, and upload
@@ -123,6 +124,7 @@ jobs:
       UV_INDEX_SPECTRAFIT_CORE_DEV_USERNAME: spectrafit-v2-build-core-read
       UV_INDEX_SPECTRAFIT_CORE_DEV_PASSWORD: ${{ secrets.CORE_READ_TOKEN }}
       SF_REQUIRE_OCR: "1"
+      SF_REQUIRE_KATEX: "1"
     steps:
       - name: Check out the scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

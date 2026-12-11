@@ -123,10 +123,11 @@ run_bare() {
     [ "$output" = "::error::npm ci of the downstream project failed (log kept off the public log)" ]
 }
 
-@test "the shard job requires OCR and installs tesseract and node before the project" {
+@test "the shard job requires OCR and KaTeX and installs tesseract and node before the project" {
     local job want
     job=$(sed -n '/^  shard:/,/^  summary:/p' "$ROOT/.github/workflows/pytest-shards.yml")
     grep -qx '      SF_REQUIRE_OCR: "1"' <<<"$job"
+    grep -qx '      SF_REQUIRE_KATEX: "1"' <<<"$job"
     want=$(printf '%s\n' install-tesseract.sh install-node.sh 'pytest.sh prepare')
     [ "$(sed -n 's|^ *run: scripts/[a-z]*/||p' <<<"$job" | grep -e '^install-tesseract' -e '^install-node' -e '^pytest.sh prepare$')" = "$want" ]
 }
