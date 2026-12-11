@@ -27,8 +27,9 @@ set -euo pipefail
 #              `cargo test --workspace --no-run`, then test stage
 #              `cargo nextest run --workspace --no-fail-fast --no-tests=fail`
 #              with a nextest config of this repository (profile core-check:
-#              JUnit to target/nextest/core-check/junit.xml) and the
-#              rust_filter words as positional name filters. nextest does not
+#              JUnit to target/nextest/core-check/junit.xml) and one
+#              filterset `-E test(=WORD)` per rust_filter word, an exact
+#              test-name match (lib/core-check.sh). nextest does not
 #              run doctests, and --config-file replaces a .config/nextest.toml
 #              of core. Writes public/counts-<platform>-rust.txt
 #   python     install stage `uv sync --all-extras --all-groups --frozen
@@ -198,7 +199,7 @@ step_rust() {
     if [[ $rc == 0 ]]; then
         stage='test'
         in_core "$priv/test.log" cargo nextest run --workspace --config-file "$cfg" --profile core-check \
-            --no-fail-fast --no-tests=fail ${RUST_FILTERS[@]+"${RUST_FILTERS[@]}"} || rc=$?
+            --no-fail-fast --no-tests=fail ${RUST_FILTER_ARGS[@]+"${RUST_FILTER_ARGS[@]}"} || rc=$?
         if [[ -f core/target/nextest/core-check/junit.xml ]]; then
             mv core/target/nextest/core-check/junit.xml "$junit"
         fi

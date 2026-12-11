@@ -10,10 +10,14 @@ set -euo pipefail
 #                        linux macos, or one of them; default both), SUITES
 #                        (array from `suite`: both -> rust python, or one of
 #                        them; default both), RUN_RUST and RUN_PYTHON (0 or
-#                        1) and RUST_FILTERS (array of the words of
+#                        1), RUST_FILTERS (array of the words of
 #                        `rust_filter`, is_rust_filter, at most
-#                        MAX_RUST_FILTERS, only with the rust suite); dies on
-#                        any other value
+#                        MAX_RUST_FILTERS, only with the rust suite) and
+#                        RUST_FILTER_ARGS (the nextest arguments `-E
+#                        test(=WORD)` per word: an exact match of the test
+#                        name within its binary, the full path for a word
+#                        with "::"; empty without a filter); dies on any
+#                        other value
 #   write_counts FILE PLATFORM SUITE TESTS FAILURES ERRORS SKIPPED EXIT STAGE
 #                        write the counts file: format=1, platform, suite,
 #                        tests, passed (tests minus the other outcomes),
@@ -38,7 +42,9 @@ set -euo pipefail
 #
 # Platform and suite names reach job and artifact names and the public log,
 # so they are fixed words. The filter words are only passed to the test
-# runner, never printed. Works with bash 3.2.
+# runner, never printed. is_rust_filter admits no filterset syntax (no
+# parentheses, operators, matcher prefixes or quotes), so a word cannot leave
+# its test(=...) predicate. Works with bash 3.2.
 
 readonly MAX_RUST_FILTERS=32
 
@@ -71,10 +77,14 @@ read_core_check_inputs() {
     is_rust_filter "$raw" || die "rust_filter must be test names of letters, digits, _ and : separated by spaces"
     read -r -a words <<<"$raw"
     RUST_FILTERS=()
+    RUST_FILTER_ARGS=()
     if ((${#words[@]})); then
         ((RUN_RUST == 1)) || die "rust_filter needs suite rust or both"
         ((${#words[@]} <= MAX_RUST_FILTERS)) || die "at most $MAX_RUST_FILTERS rust_filter names per run"
         RUST_FILTERS=("${words[@]}")
+        for word in "${words[@]}"; do
+            RUST_FILTER_ARGS+=(-E "test(=$word)")
+        done
     fi
 }
 

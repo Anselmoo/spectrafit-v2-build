@@ -14,8 +14,9 @@ name: Core check
 #            file (stable when there is none), then
 #              rust    cargo test --workspace --no-run, then cargo-nextest
 #                      0.9.152 (scripts/ci/install-nextest.sh) over the
-#                      workspace without fail-fast, JUnit per test, filtered
-#                      by rust_filter when given; no doctests
+#                      workspace without fail-fast, JUnit per test, only
+#                      the tests named exactly in rust_filter when given; no
+#                      doctests
 #              python  uv sync --all-extras --all-groups --frozen,
 #                      maturin develop --release and pytest -n auto --no-cov
 #            and upload
@@ -65,7 +66,7 @@ on:
         type: choice
         options: [both, rust, python]
       rust_filter:
-        description: Empty, or Rust test names (letters, digits, _ and :) separated by spaces
+        description: Empty, or exact Rust test names (letters, digits, _ and :) separated by spaces
         required: false
         default: ""
         type: string
