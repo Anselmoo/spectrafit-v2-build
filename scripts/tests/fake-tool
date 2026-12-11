@@ -4,6 +4,7 @@ set -euo pipefail
 # linked under the name it replaces; no package, archive or download is real.
 #
 #   sudo CMD...   runs CMD
+#   chown ...     appends "chown ARGS" to $STUB_LOG (no owner changes)
 #   apt-get ...   appends "apt-get ARGS" to $STUB_LOG, prints a private marker,
 #                 exits $FAKE_APT_EXIT (default 0)
 #   tesseract     --version prints a two-line version; --list-langs prints a
@@ -38,6 +39,7 @@ fake_tesseract() {
 
 case ${0##*/} in
     sudo) exec "$@" ;;
+    chown) log "chown $*" ;;
     apt-get)
         log "apt-get $*"
         printf 'private_marker_apt\n'

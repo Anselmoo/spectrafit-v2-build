@@ -113,3 +113,39 @@ run_bare() {
     want=$(printf '%s\n' install-tesseract.sh install-node.sh 'pytest.sh prepare')
     [ "$(sed -n 's|^ *run: scripts/[a-z]*/||p' <<<"$job" | grep -e '^install-tesseract' -e '^install-node' -e '^pytest.sh prepare$')" = "$want" ]
 }
+
+# foreign_owner with stub sudo and chown; git is real, with HOME and the system
+# configuration in the test directory. GIT_TEST_ASSUME_DIFFERENT_OWNER stands
+# in for the owner change the stub chown does not make.
+foreign_checkout() {
+    export HOME="$BATS_TEST_TMPDIR/home" GIT_CONFIG_SYSTEM="$BATS_TEST_TMPDIR/system.gitconfig"
+    mkdir -p "$HOME"
+    : >"$GIT_CONFIG_SYSTEM"
+    dir="$BATS_TEST_TMPDIR/downstream"
+    git init -q "$dir"
+    stub sudo chown
+}
+
+@test "foreign_owner hands the checkout to root, trusts it and checks git refuses it untrusted" {
+    foreign_checkout
+    GIT_TEST_ASSUME_DIFFERENT_OWNER=1 PATH="$STUBS:$PATH" run in_lib log,check,downstream foreign_owner "$dir"
+    [ "$status" -eq 0 ]
+    real=$(cd "$dir" && pwd -P)
+    grep -qx "chown root:root $real $real/.git" "$STUB_LOG"
+    [ "$(git config --global --get-all safe.directory)" = "$real" ]
+    [ "$(git config --system --get-all safe.directory)" = "$real" ]
+}
+
+@test "foreign_owner fails when git still reads the checkout without trust" {
+    foreign_checkout
+    PATH="$STUBS:$PATH" run in_lib log,check,downstream foreign_owner "$dir"
+    [ "$status" -ne 0 ]
+    [[ $output == *"the foreign-owner condition is not in place"* ]]
+}
+
+@test "the shard job hands the checkout to another user before installing it" {
+    run grep -n -e '^    fetch_at_sha downstream' -e '^    foreign_owner downstream' -e '^    install_downstream downstream' "$ROOT/scripts/shards/pytest.sh"
+    [ "$status" -eq 0 ]
+    [ "${#lines[@]}" -eq 3 ]
+    [[ ${lines[1]} == *foreign_owner* ]]
+}
