@@ -21,6 +21,15 @@ set -euo pipefail
 #                                 for the project's node-backed checks; dies
 #                                 when DIR has no package-lock.json or npm
 #                                 fails
+#   foreign_owner DIR             hand DIR and DIR/.git (not their contents) to
+#                                 root, mode 0777, as a container runner's
+#                                 checkout belongs to another user than the
+#                                 job; trust DIR in the global and system git
+#                                 configuration as the project's own CI does;
+#                                 then die unless git with no global and no
+#                                 system configuration refuses DIR, so a test
+#                                 helper that strips git's configuration fails
+#                                 here as it fails there
 #   core_sha_of PYTHON            set CORE_SHA_FOUND to core_sha of the
 #                                 spectrafit-core binary PYTHON imports
 #                                 (run from an empty directory, stderr to a
@@ -59,6 +68,19 @@ install_node_modules() {
     [[ -f $dir/package-lock.json ]] || die "the downstream project has no package-lock.json"
     (cd "$dir" && run_quiet "$log" npm ci --ignore-scripts --no-audit --no-fund) ||
         die "npm ci of the downstream project failed (log kept off the public log)"
+}
+
+foreign_owner() {
+    local dir
+    dir=$(cd "$1" && pwd -P)
+    sudo chown root:root "$dir" "$dir/.git" || die "could not hand the downstream checkout to another user"
+    sudo chmod 0777 "$dir" "$dir/.git" || die "could not keep the downstream checkout writable"
+    git config --global --add safe.directory "$dir"
+    sudo git config --system --add safe.directory "$dir" || die "could not trust the downstream checkout system-wide"
+    if GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
+        die "git reads the downstream checkout without trust: the foreign-owner condition is not in place"
+    fi
+    git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || die "git refuses the trusted downstream checkout"
 }
 
 core_sha_of() {

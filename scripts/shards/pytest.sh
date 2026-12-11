@@ -8,8 +8,9 @@ set -euo pipefail
 #   plan     (plan job) read the inputs, resolve insider_ref to one commit SHA
 #            and set the outputs `sha`, `shards`, `matrix` ([0..SHARDS-1]) and
 #            `coverage` (0 or 1)
-#   prepare  (shard job) fetch the downstream project at SHA into ./downstream
-#            and install it (see scripts/lib/downstream.sh; core_version, when
+#   prepare  (shard job) fetch the downstream project at SHA into ./downstream,
+#            hand the checkout to another user as on the project's container
+#            runners (foreign_owner) and install it (see scripts/lib/downstream.sh; core_version, when
 #            given, replaces the lock's spectrafit-core), then its node
 #            packages with npm ci --ignore-scripts (needs npm on PATH, see
 #            scripts/ci/install-node.sh)
@@ -117,6 +118,7 @@ step_prepare() {
     cred=$(basic_auth "$INSIDER_USER" "$INSIDER_TOKEN")
     mask "$cred"
     fetch_at_sha downstream "$INSIDER_REPO_URL" "$cred" "$SHA"
+    foreign_owner downstream
     install_downstream downstream "$CORE_VERSION" "$(private_dir shard)/install.log"
     install_node_modules downstream "$(private_dir shard)/npm.log"
     say "shard $SHARD of $SHARDS prepared"
