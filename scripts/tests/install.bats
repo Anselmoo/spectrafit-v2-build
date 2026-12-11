@@ -1,9 +1,10 @@
 #!/usr/bin/env bats
 # The OCR and node tools of the shard job: scripts/ci/install-tesseract.sh
 # (apt through stub sudo and apt-get, a stub tesseract), the refusals of
-# scripts/ci/install-node.sh before anything is unpacked (stub curl and
-# uname), install_node_modules of scripts/lib/downstream.sh (stub npm), and
-# the wiring of the shard job in pytest-shards.yml. The stubs are
+# scripts/ci/install-node.sh and scripts/ci/install-nextest.sh (the core
+# check's test runner) before anything is unpacked (stub curl and uname),
+# install_node_modules of scripts/lib/downstream.sh (stub npm), and the
+# wiring of the shard job in pytest-shards.yml. The stubs are
 # scripts/tests/fake-tool; their private markers must stay off the output.
 
 load helpers
@@ -77,6 +78,22 @@ run_bare() {
     FAKE_UNAME_M=riscv64 run_bare "$ROOT/scripts/ci/install-node.sh"
     [ "$status" -eq 1 ]
     [ "$output" = "::error::no pinned node build for Linux riscv64" ]
+    [ ! -e "$STUB_LOG" ]
+}
+
+@test "install-nextest refuses an archive whose checksum differs and puts nothing on PATH" {
+    stub curl uname
+    run_bare "$ROOT/scripts/ci/install-nextest.sh"
+    [ "$status" -eq 1 ]
+    [ "$output" = "::error::cargo-nextest archive checksum mismatch" ]
+    [ ! -s "$GITHUB_PATH" ]
+}
+
+@test "install-nextest refuses a runner without a pinned build before downloading" {
+    stub curl uname
+    FAKE_UNAME_M=aarch64 run_bare "$ROOT/scripts/ci/install-nextest.sh"
+    [ "$status" -eq 1 ]
+    [ "$output" = "::error::no pinned cargo-nextest build for Linux aarch64" ]
     [ ! -e "$STUB_LOG" ]
 }
 

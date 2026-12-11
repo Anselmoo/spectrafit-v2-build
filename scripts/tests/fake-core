@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Stand-in for the tools of the core check tests (scripts/tests/core-check.bats),
+# linked under the name it replaces; no real compiler, test runner or Python
+# is involved.
+#
+# Every call appends "NAME ARGS" to $STUB_LOG (with PYTHONPATH for uv run,
+# RUSTUP_TOOLCHAIN for cargo),
+# prints a private marker on stdout and stderr, and appends a marker to each
+# runner file (GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, GITHUB_ENV, GITHUB_PATH)
+# that is set.
+#
+#   cargo test ... --no-run   exits $FAKE_BUILD_EXIT (default 0)
+#   cargo nextest run ...     writes target/nextest/core-check/junit.xml with
+#                             two passing cases and one failing case
+#                             (private_marker_name) when $FAKE_TEST_FAIL is
+#                             set, then exits 100; with $FAKE_NO_JUNIT it
+#                             writes nothing and exits 4
+#   uv sync ...               exits $FAKE_SYNC_EXIT (default 0)
+#   uv run ... maturin ...    exits 0
+#   uv run ... pytest ...     writes the --junitxml report: three cases, one
+#                             skipped, one failing when $FAKE_TEST_FAIL is
+#                             set (then exits 1)
+#   rustup ...                exits 0
+
+log() {
+    printf '%s\n' "$*" >>"$STUB_LOG"
+}
+
+noise() {
+    local f
+    printf 'private_marker_stdout\n'
+    printf 'private_marker_stderr\n' >&2
+    for f in "${GITHUB_STEP_SUMMARY:-}" "${GITHUB_OUTPUT:-}" "${GITHUB_ENV:-}" "${GITHUB_PATH:-}"; do
+        if [[ -n $f ]]; then
+            printf 'private_marker_runner_file=1\n' >>"$f"
+        fi
+    done
+}
+
+junit() {
+    local out=$1 fail=$2
+    {
+        printf '<testsuites><testsuite name="s">\n'
+        printf '<testcase classname="c" name="private_marker_a"/>\n'
+        printf '<testcase classname="c" name="private_marker_b"/>\n'
+        if [[ $fail == skip ]]; then
+            printf '<testcase classname="c" name="private_marker_s"><skipped/></testcase>\n'
+        fi
+        if [[ -n ${FAKE_TEST_FAIL:-} ]]; then
+            printf '<testcase classname="c" name="private_marker_name"><failure>private_marker_trace</failure></testcase>\n'
+        fi
+        printf '</testsuite></testsuites>\n'
+    } >"$out"
+}
+
+fake_cargo() {
+    if [[ ${1:-} == nextest ]]; then
+        [[ -z ${FAKE_NO_JUNIT:-} ]] || exit 4
+        mkdir -p target/nextest/core-check
+        junit target/nextest/core-check/junit.xml none
+        [[ -z ${FAKE_TEST_FAIL:-} ]] || exit 100
+        exit 0
+    fi
+    exit "${FAKE_BUILD_EXIT:-0}"
+}
+
+fake_uv() {
+    local arg out=''
+    case ${1:-} in
+        sync) exit "${FAKE_SYNC_EXIT:-0}" ;;
+    esac
+    for arg in "$@"; do
+        case $arg in
+            --junitxml=*) out=${arg#--junitxml=} ;;
+        esac
+    done
+    [[ -n $out ]] || exit 0
+    junit "$out" skip
+    [[ -z ${FAKE_TEST_FAIL:-} ]] || exit 1
+}
+
+name=${0##*/}
+if [[ $name == uv && ${1:-} == run ]]; then
+    log "uv PYTHONPATH=${PYTHONPATH:-} $*"
+elif [[ $name == cargo ]]; then
+    log "cargo RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-} $*"
+else
+    log "$name $*"
+fi
+noise
+case $name in
+    cargo) fake_cargo "$@" ;;
+    uv) fake_uv "$@" ;;
+    rustup) exit 0 ;;
+    *) exit 127 ;;
+esac

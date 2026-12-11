@@ -17,6 +17,9 @@ set -euo pipefail
 #   is_gate_name G    a gate name: a lowercase letter, then lowercase letters,
 #                     digits and "-"
 #   is_flag F         "0" or "1"
+#   is_rust_filter F  Rust test name filters: words of letters, digits, "_"
+#                     and ":", separated by single or repeated spaces; empty
+#                     is accepted (no filter)
 #
 # Works with bash 3.2 (macOS runners).
 
@@ -55,4 +58,9 @@ is_gate_name() {
 
 is_flag() {
     [[ $1 == 0 || $1 == 1 ]]
+}
+
+is_rust_filter() {
+    local re='^[A-Za-z0-9_: ]*$'
+    [[ $1 =~ $re ]]
 }
