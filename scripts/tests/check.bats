@@ -85,3 +85,14 @@ load helpers
     run in_lib check is_marks ""
     [ "$status" -eq 1 ]
 }
+
+@test "is_rust_filter accepts empty or test paths and refuses filterset syntax" {
+    run in_lib check is_rust_filter ""
+    [ "$status" -eq 0 ]
+    run in_lib check is_rust_filter 'mod_a::tests::a_b  c9'
+    [ "$status" -eq 0 ]
+    run in_lib check is_rust_filter 'test(=a) | b'
+    [ "$status" -eq 1 ]
+    run in_lib check is_rust_filter $'a\nb'
+    [ "$status" -eq 1 ]
+}
