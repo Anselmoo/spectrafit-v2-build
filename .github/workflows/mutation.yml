@@ -43,6 +43,9 @@ name: Mutation
 # token is never used here.
 
 on:
+  # Trial only, dropped before the merge: inputs from .github/mutation-trial.json.
+  push:
+    branches: [ci/mutation]
   workflow_dispatch:
     inputs:
       insider_ref:
@@ -94,7 +97,7 @@ jobs:
 
       - name: Resolve the commit and plan the parts
         id: plan
-        run: scripts/mutation/mutation.sh plan
+        run: GITHUB_EVENT_PATH=.github/mutation-trial.json scripts/mutation/mutation.sh plan
 
   stats:
     name: stats
@@ -126,7 +129,7 @@ jobs:
         run: scripts/ci/install-age.sh
 
       - name: Fetch and install the downstream project
-        run: scripts/mutation/mutation.sh prepare
+        run: GITHUB_EVENT_PATH=.github/mutation-trial.json scripts/mutation/mutation.sh prepare
 
       - name: Collect the stats (exit code only)
         run: scripts/mutation/mutation.sh stats
@@ -205,7 +208,7 @@ jobs:
         run: scripts/ci/install-age.sh
 
       - name: Fetch and install the downstream project
-        run: scripts/mutation/mutation.sh prepare
+        run: GITHUB_EVENT_PATH=.github/mutation-trial.json scripts/mutation/mutation.sh prepare
 
       - name: Download the encrypted stats
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
