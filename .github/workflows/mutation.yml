@@ -1,0 +1,273 @@
+name: Mutation
+
+# Runs the downstream project's full mutation run at one commit, one
+# GitHub-hosted runner per part, with nothing published that relates to the
+# private source. Steps are scripts/mutation/mutation.sh; its header has the
+# details.
+#
+# Jobs:
+#   plan     resolves insider_ref to one commit SHA, counts the project's parts
+#            and builds the matrix of part numbers; it fails early when
+#            keys/results.age.pub is not a recipient
+#   stats    collects once which test covers what and uploads
+#              mutation-stats.age  that file for the parts of this run only,
+#                                  encrypted with a key derived from
+#                                  INSIDER_TOKEN, the run id and the commit;
+#                                  kept 1 day
+#              counts-stats        exit=<int>, seconds=<int>
+#              log-stats.age       the log sealed with age
+#   part     per number: install the project, open the stats file, run the
+#            part, its output to a private log only, and upload
+#              counts-part-<k>     exit, seconds, planned, judged, survived and
+#                                  stopped (1 when the time limit ended it)
+#              result-part-<k>.age the result files and the log, sealed
+#            counts and sealed files are kept 3 days; the job fails when exit
+#            is not 0 or the part was stopped
+#   summary  fails on a missing or malformed counts file, any exit other than 0
+#            or fewer judged than planned mutants; prints one line per part
+#            and a verdict
+#
+# Parts appear as numbers only; their names are private and are resolved on the
+# runner. A part ends itself 15 minutes before the job's timeout, so that a
+# part that does not fit still uploads what it judged. JOB_MINUTES and
+# timeout-minutes of the part job must stay equal; hosted jobs end at 360.
+#
+# The run page shows dispatch inputs, so they are restricted to neutral forms:
+# insider_ref is main or a full commit SHA, parts `all` or numbers. The scripts
+# read them from the event file, so no input appears in a step header. Open a
+# sealed file with `age -d -i <identity> <file>`; a part's result is a tar.gz.
+#
+# Secrets: INSIDER_REPO_URL, INSIDER_TOKEN (read_repository), CORE_PYPI_URL,
+# CORE_READ_TOKEN (read_repository, read_package_registry; user
+# spectrafit-v2-build-core-read), as in pytest-shards.yml. The registry write
+# token is never used here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      insider_ref:
+        description: main or a full 40-character commit SHA of the downstream project
+        required: false
+        default: main
+        type: string
+      parts:
+        description: all, or space-separated part numbers from 0
+        required: false
+        default: all
+        type: string
+      max_parallel:
+        description: Parts that run at the same time (1 to 20)
+        required: false
+        default: "10"
+        type: string
+      core_version:
+        description: Dev version of spectrafit-core to install instead of the lock's. Empty uses the lock
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      max_parallel: ${{ steps.plan.outputs.max_parallel }}
+    env:
+      INSIDER_USER: spectrafit-v2-build-insider
+      INSIDER_REPO_URL: ${{ secrets.INSIDER_REPO_URL }}
+      INSIDER_TOKEN: ${{ secrets.INSIDER_TOKEN }}
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the commit and plan the parts
+        id: plan
+        run: scripts/mutation/mutation.sh plan
+
+  stats:
+    name: stats
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      SHA: ${{ needs.plan.outputs.sha }}
+      INSIDER_USER: spectrafit-v2-build-insider
+      INSIDER_REPO_URL: ${{ secrets.INSIDER_REPO_URL }}
+      INSIDER_TOKEN: ${{ secrets.INSIDER_TOKEN }}
+      CORE_PYPI_URL: ${{ secrets.CORE_PYPI_URL }}
+      CORE_READ_TOKEN: ${{ secrets.CORE_READ_TOKEN }}
+      CORE_READ_USER: spectrafit-v2-build-core-read
+      UV_INDEX_SPECTRAFIT_CORE_DEV_USERNAME: spectrafit-v2-build-core-read
+      UV_INDEX_SPECTRAFIT_CORE_DEV_PASSWORD: ${{ secrets.CORE_READ_TOKEN }}
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10
+        with:
+          enable-cache: false
+
+      - name: Install age
+        run: scripts/ci/install-age.sh
+
+      - name: Fetch and install the downstream project
+        run: scripts/mutation/mutation.sh prepare
+
+      - name: Collect the stats (exit code only)
+        run: scripts/mutation/mutation.sh stats
+
+      - name: Seal the log
+        if: always()
+        run: scripts/mutation/mutation.sh seal-stats
+
+      - name: Upload the counts file
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: counts-stats
+          path: ${{ runner.temp }}/public/counts-stats.txt
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload the sealed log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: log-stats.age
+          path: ${{ runner.temp }}/public/log-stats.age
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Verdict
+        run: scripts/mutation/mutation.sh verdict-stats
+
+      - name: Upload the encrypted stats for the parts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: mutation-stats.age
+          path: ${{ runner.temp }}/public/stats.age
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove registry credentials
+        if: always()
+        run: scripts/mutation/mutation.sh cleanup
+
+  part:
+    name: part ${{ matrix.part }}
+    needs: [plan, stats]
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.plan.outputs.max_parallel) }}
+      matrix:
+        part: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      JOB_MINUTES: "350"
+      SHA: ${{ needs.plan.outputs.sha }}
+      PART: ${{ matrix.part }}
+      INSIDER_USER: spectrafit-v2-build-insider
+      INSIDER_REPO_URL: ${{ secrets.INSIDER_REPO_URL }}
+      INSIDER_TOKEN: ${{ secrets.INSIDER_TOKEN }}
+      CORE_PYPI_URL: ${{ secrets.CORE_PYPI_URL }}
+      CORE_READ_TOKEN: ${{ secrets.CORE_READ_TOKEN }}
+      CORE_READ_USER: spectrafit-v2-build-core-read
+      UV_INDEX_SPECTRAFIT_CORE_DEV_USERNAME: spectrafit-v2-build-core-read
+      UV_INDEX_SPECTRAFIT_CORE_DEV_PASSWORD: ${{ secrets.CORE_READ_TOKEN }}
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10
+        with:
+          enable-cache: false
+
+      - name: Install age
+        run: scripts/ci/install-age.sh
+
+      - name: Fetch and install the downstream project
+        run: scripts/mutation/mutation.sh prepare
+
+      - name: Download the encrypted stats
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: mutation-stats.age
+          path: ${{ runner.temp }}/stats
+
+      - name: Open the stats
+        run: scripts/mutation/mutation.sh open-stats
+
+      - name: Run the part (counts only)
+        run: scripts/mutation/mutation.sh part
+
+      - name: Seal the results
+        if: always()
+        run: scripts/mutation/mutation.sh seal
+
+      - name: Upload the counts file
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: counts-part-${{ matrix.part }}
+          path: ${{ runner.temp }}/public/counts-part-${{ matrix.part }}.txt
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload the sealed results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: result-part-${{ matrix.part }}.age
+          path: ${{ runner.temp }}/public/result-part-${{ matrix.part }}.age
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Verdict
+        run: scripts/mutation/mutation.sh verdict
+
+      - name: Remove registry credentials
+        if: always()
+        run: scripts/mutation/mutation.sh cleanup
+
+  summary:
+    name: summary
+    needs: [plan, stats, part]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MATRIX: ${{ needs.plan.outputs.matrix }}
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download counts files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: counts-*
+          path: ${{ runner.temp }}/counts
+          merge-multiple: true
+
+      - name: Check all parts
+        run: scripts/mutation/mutation.sh summary "$RUNNER_TEMP/counts"
