@@ -6,7 +6,8 @@ Usage:
 
 ``stamp`` prints ``devYYYYMMDDHHMMSS`` for a commit time in UTC, the suffix
 both wheels of one commit share. ``base`` prints the base X.Y.Z of the next
-dev build: OVERRIDE when it is given and non-empty; otherwise, with
+dev build: OVERRIDE when it is given and non-empty; otherwise
+``[tool.spectrafit] next_version`` when the file has it (X.Y.Z); otherwise, with
 ``[project].version`` of the file being a release X.Y.Z, X.Y.(Z+1), and with
 X.Y.Z.devN, X.Y.Z (a local part ``+...`` is ignored). Any other version form
 (rc, a, b, post) exits 1 with a message on standard error.
@@ -33,6 +34,26 @@ def stamp(seconds: int) -> str:
     """
     moment = datetime.datetime.fromtimestamp(seconds, datetime.UTC)
     return "dev" + moment.strftime("%Y%m%d%H%M%S")
+
+
+def planned_base(data: dict) -> str | None:
+    """Read the base that the project file states itself.
+
+    Args:
+        data: The parsed pyproject.toml.
+
+    Returns:
+        ``[tool.spectrafit] next_version``, or None when the key is missing.
+
+    Raises:
+        ValueError: The key is there but is not X.Y.Z.
+    """
+    base = data.get("tool", {}).get("spectrafit", {}).get("next_version")
+    if base is None:
+        return None
+    if not isinstance(base, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", base):
+        raise ValueError("next_version must be X.Y.Z")
+    return base
 
 
 def next_base(version: str) -> str:
@@ -72,9 +93,9 @@ def main(argv: list[str]) -> int:
             print(argv[2])
             return 0
         with open(argv[1], "rb") as handle:
-            version = tomllib.load(handle)["project"]["version"]
+            data = tomllib.load(handle)
         try:
-            print(next_base(version))
+            print(planned_base(data) or next_base(data["project"]["version"]))
         except ValueError as error:
             print(error, file=sys.stderr)
             return 1

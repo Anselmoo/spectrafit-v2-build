@@ -73,10 +73,11 @@ name: Dev wheel
 # The version is <base>.dev<YYYYMMDDHHMMSS> with the UTC commit time of the
 # SHA, so both wheels of one commit share one version. `version` is optional.
 # When it is empty, `resolve` derives it after the fetch as a dev build of the
-# next release: with [project].version of pyproject.toml at the SHA being a
-# release X.Y.Z, <base> is X.Y.(Z+1); with X.Y.Z.devN it is X.Y.Z (a local part
-# is ignored). Any other form (rc, a, b) fails. The optional `base` input
-# (X.Y.Z) replaces the derived base. When `version` is given, the job checks
+# next release: <base> is [tool.spectrafit] next_version of pyproject.toml at
+# the SHA when it is there. Without it, with [project].version being a release
+# X.Y.Z, <base> is X.Y.(Z+1); with X.Y.Z.devN it is X.Y.Z (a local part is
+# ignored). Any other form (rc, a, b) fails. The optional `base` input (X.Y.Z)
+# replaces the derived base. When `version` is given, the job checks
 # the format and that the suffix is the commit time, and fails otherwise; `base`
 # is then ignored with a warning. The resolved version is a build job output
 # (used by the quick-tests job) and is written to the job summary as
