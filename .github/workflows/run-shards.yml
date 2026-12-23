@@ -7,12 +7,12 @@ name: Run shards
 #
 # Jobs:
 #   plan     resolves insider_ref to one commit SHA and checks the shard
-#            directory committed there: manifest.json must name `shards`
+#            directory committed there: manifest.json must list `shards`
 #            shards and shard-<k>.json must exist for each k; it fails early
 #            when keys/results.age.pub is not a recipient
 #   shard    per k: install the project, run its batch worker with
-#            SLURM_ARRAY_TASK_ID=k and --shard-dir on a private copy, and
-#            upload
+#            SLURM_ARRAY_TASK_ID=k on a private copy (the module the committed
+#            file `worker` names, else the project's own), and upload
 #              status-shard-<k>       plaintext: worker exit code, result 0|1
 #              result-shard-<k>.age   result-<k>.json sealed with age
 #            both kept 3 days. A failed fit is a row of the result; only a
@@ -89,7 +89,7 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 330
     env:
       SHA: ${{ needs.plan.outputs.sha }}
       SHARD: ${{ matrix.shard }}
