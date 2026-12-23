@@ -32,3 +32,23 @@ XML
     run python3 -I "$ROOT/scripts/py/junit_counts.py" "$BATS_TEST_TMPDIR/bad.xml"
     [ "$status" -eq 3 ]
 }
+
+@test "merge joins two reports, and keeps the readable one when the other is missing" {
+    printf '<testsuites><testsuite><testcase name="a"/></testsuite></testsuites>' >"$BATS_TEST_TMPDIR/a.xml"
+    printf '<testsuite><testcase name="b"><failure/></testcase></testsuite>' >"$BATS_TEST_TMPDIR/b.xml"
+    run python3 -I "$ROOT/scripts/py/junit_merge.py" "$BATS_TEST_TMPDIR/m.xml" "$BATS_TEST_TMPDIR/a.xml" "$BATS_TEST_TMPDIR/b.xml"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    run python3 -I "$ROOT/scripts/py/junit_counts.py" "$BATS_TEST_TMPDIR/m.xml"
+    [ "$output" = $'tests=2\nfailures=1\nerrors=0\nskipped=0' ]
+    run python3 -I "$ROOT/scripts/py/junit_merge.py" "$BATS_TEST_TMPDIR/n.xml" "$BATS_TEST_TMPDIR/a.xml" "$BATS_TEST_TMPDIR/none.xml"
+    [ "$status" -eq 3 ]
+    run python3 -I "$ROOT/scripts/py/junit_counts.py" "$BATS_TEST_TMPDIR/n.xml"
+    [ "${lines[0]}" = tests=1 ]
+    run python3 -I "$ROOT/scripts/py/junit_merge.py" "$BATS_TEST_TMPDIR/o.xml" "$BATS_TEST_TMPDIR/none.xml"
+    [ "$status" -eq 3 ]
+    [ ! -e "$BATS_TEST_TMPDIR/o.xml" ]
+    run python3 -I "$ROOT/scripts/py/junit_merge.py" "$BATS_TEST_TMPDIR/no/dir.xml" "$BATS_TEST_TMPDIR/a.xml"
+    [ "$status" -eq 3 ]
+    [ -z "$output" ]
+}

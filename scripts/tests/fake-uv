@@ -16,7 +16,12 @@ set -euo pipefail
 # "boom"; it exits 1 when any test failed, else 0. Exits 2 when
 # $FAKE_COLLECT_FAIL is set during collection. When $FAKE_ARGS_LOG is set, a
 # test run appends its arguments to it, one line per run. With --cov it writes
-# a marker line to $COVERAGE_FILE.
+# a marker line to $COVERAGE_FILE, appended with --cov-append. In this
+# stub, an id containing "serial" runs only under a -m expression ending in
+# "and serial", every other id only under one ending in "and not serial"; a
+# run that selects no id exits 5. $FAKE_EXIT_PARALLEL and $FAKE_EXIT_SERIAL
+# replace the exit code of that pass; $FAKE_NO_JUNIT names a pass that writes
+# no report; $FAKE_LOSE names a pass that leaves its first id out.
 
 if [[ " $* " == *" poe ci-gate "* ]]; then
     printf 'gate-private-marker gate=%s base=%s nosync=%s args=%s\n' \
@@ -33,10 +38,15 @@ ids_file=
 junit=
 collect=0
 cov=0
+append=0
+pass=
 for arg in "$@"; do
     case $arg in
         --collect-only) collect=1 ;;
         --cov) cov=1 ;;
+        --cov-append) append=1 ;;
+        *" and not serial") pass=parallel ;;
+        *" and serial") pass=serial ;;
         @*) ids_file=${arg#@} ;;
         --junitxml=*) junit=${arg#--junitxml=} ;;
     esac
@@ -52,14 +62,26 @@ fi
 if [[ -n ${FAKE_ARGS_LOG:-} ]]; then
     printf '%s\n' "$*" >>"$FAKE_ARGS_LOG"
 fi
-if ((cov)); then
+if ((append)); then
+    printf 'coverage-private-marker\n' >>"$COVERAGE_FILE"
+elif ((cov)); then
     printf 'coverage-private-marker\n' >"$COVERAGE_FILE"
 fi
 
 failed=0
+ran=0
 {
     printf '<testsuites><testsuite name="pytest">\n'
     while IFS= read -r id; do
+        case $pass:$id in
+            parallel:*serial*) continue ;;
+            parallel:* | serial:*serial*) ran=1 ;;
+            *) continue ;;
+        esac
+        if [[ ${FAKE_LOSE:-} == "$pass" && -z ${lost:-} ]]; then
+            lost=1
+            continue
+        fi
         if [[ $id == *boom* ]]; then
             printf '<testcase classname="c" name="%s"><failure>trace</failure></testcase>\n' "$id"
             failed=1
@@ -69,4 +91,13 @@ failed=0
     done <"$ids_file"
     printf '</testsuite></testsuites>\n'
 } >"$junit"
+if [[ ${FAKE_NO_JUNIT:-} == "$pass" ]]; then
+    rm "$junit"
+fi
+case $pass in
+    parallel) forced=${FAKE_EXIT_PARALLEL:-} ;;
+    *) forced=${FAKE_EXIT_SERIAL:-} ;;
+esac
+[[ -z $forced ]] || exit "$forced"
+((ran)) || exit 5
 exit "$failed"
