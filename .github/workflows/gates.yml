@@ -22,7 +22,9 @@ name: Gates
 #
 # The run page shows dispatch inputs, so they are restricted to neutral forms:
 # insider_ref is main or a full commit SHA, base_sha empty or a full commit
-# SHA, gates up to 16 names of lowercase letters, digits and "-". The scripts
+# SHA, gates up to 16 names of lowercase letters, digits and "-", platform one
+# of two fixed words. `platform` picks the runner of the gate jobs: linux
+# (x86_64, ubuntu-latest) or macos (arm64, macos-latest). The scripts
 # read them from the event file, so no input appears in a step header. Open a
 # log with `age -d -i <identity> log-gate-<name>.age` (see README.md).
 #
@@ -49,6 +51,12 @@ on:
         required: true
         default: lint ts release replay fuzz schemas golden
         type: string
+      platform:
+        description: Runner of the gate jobs
+        required: false
+        default: linux
+        type: choice
+        options: [linux, macos]
       core_version:
         description: Dev version of spectrafit-core to install instead of the lock's. Empty uses the lock
         required: false
@@ -91,7 +99,7 @@ jobs:
       fail-fast: false
       matrix:
         gate: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.platform == 'macos' && 'macos-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     env:
       SHA: ${{ needs.plan.outputs.sha }}

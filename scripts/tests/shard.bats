@@ -210,6 +210,74 @@ run_shard() {
     [[ $output == *"shard 1: sealed JUnit missing"* ]] || false
 }
 
+@test "end to end: serial tests run in a second pass in one process, and both passes count" {
+    command -v age >/dev/null || skip "age is not on PATH"
+    end_to_end_setup 1
+    printf 't/x.py::test_serial_%s\n' 1 2 3 4 5 6 >>"$FAKE_IDS"
+    export FAKE_ARGS_LOG="$BATS_TEST_TMPDIR/args.log"
+    for k in 0 1 2; do
+        run run_shard "$k"
+        [ "$status" -eq 0 ]
+    done
+    [ "$(grep -cE -- ' -n auto --dist loadgroup .* -m \(not slow\) and not serial ' "$FAKE_ARGS_LOG")" -eq 3 ]
+    [ "$(grep -v -- ' -n auto ' "$FAKE_ARGS_LOG" | grep -cE -- ' --cov-append -m \(not slow\) and serial ')" -eq 3 ]
+    run "$ROOT/scripts/shards/pytest.sh" summary "$RUNNER_TEMP/public"
+    [ "$status" -eq 0 ]
+    [[ $output == *"total: 3/3 shards, collected 18, tests 18, failures 0"* ]] || false
+}
+
+@test "end to end: a failure in the serial pass alone fails its shard" {
+    command -v age >/dev/null || skip "age is not on PATH"
+    end_to_end_setup
+    printf 't/x.py::test_serial_boom\n' >>"$FAKE_IDS"
+    local failed=0
+    for k in 0 1 2; do
+        run run_shard "$k"
+        [ "$status" -eq 0 ] || failed=$((failed + 1))
+    done
+    [ "$failed" -eq 1 ]
+}
+
+@test "end to end: an exit code alone fails the shard, in either pass, also 5 after tests ran" {
+    command -v age >/dev/null || skip "age is not on PATH"
+    local pass code
+    for pass in PARALLEL SERIAL; do
+        for code in 1 3 5; do
+            rm -rf "${BATS_TEST_TMPDIR:?}/runner"
+            end_to_end_setup
+            printf '{"inputs": {"insider_ref": "main", "shards": "1", "marks": "not slow", "core_version": "", "coverage": ""}}' >"$GITHUB_EVENT_PATH"
+            export SHARDS=1
+            printf 't/x.py::test_serial_1\n' >>"$FAKE_IDS"
+            run env "FAKE_EXIT_$pass=$code" bash -c "$(declare -f run_shard); run_shard 0"
+            [ "$status" -eq 1 ]
+            grep -qx 'failures=0' "$RUNNER_TEMP/public/counts-shard-0.txt"
+            grep -qx "pytest_exit=$code" "$RUNNER_TEMP/public/counts-shard-0.txt"
+        done
+    done
+}
+
+@test "end to end: a lost test or a missing report fails the shard, and the other report is sealed" {
+    command -v age >/dev/null || skip "age is not on PATH"
+    local pass fault
+    for pass in parallel serial; do
+        for fault in FAKE_LOSE FAKE_NO_JUNIT; do
+            rm -rf "${BATS_TEST_TMPDIR:?}/runner"
+            end_to_end_setup
+            printf '{"inputs": {"insider_ref": "main", "shards": "1", "marks": "not slow", "core_version": "", "coverage": ""}}' >"$GITHUB_EVENT_PATH"
+            export SHARDS=1
+            printf 't/x.py::test_serial_%s\n' 1 2 >>"$FAKE_IDS"
+            run env "$fault=$pass" bash -c "$(declare -f run_shard); run_shard 0"
+            [ "$status" -eq 1 ]
+            [[ $output == *"shard 0 failed"* ]] || false
+            if [[ $fault == FAKE_NO_JUNIT ]]; then
+                grep -qx 'errors=1' "$RUNNER_TEMP/public/counts-shard-0.txt"
+            fi
+            [ -f "$RUNNER_TEMP/public/junit-shard-0.age" ]
+            [ -z "$(find "$RUNNER_TEMP/private/shard" -name 'junit*')" ]
+        done
+    done
+}
+
 @test "end to end: a collection error fails the shard with its exit code only" {
     end_to_end_setup
     # shellcheck disable=SC2016 # $1 and $2 expand in the inner bash, not here
@@ -240,7 +308,7 @@ run_shard() {
             [ "$status" -eq 0 ]
         done
         [ "$(wc -l <"$FAKE_ARGS_LOG")" -ge 1 ]
-        run grep -vc -- ' -p no:cacheprovider --no-cov -m ' "$FAKE_ARGS_LOG"
+        run grep -vcE -- ' -p no:cacheprovider( -n auto --dist loadgroup)? --no-cov -m ' "$FAKE_ARGS_LOG"
         [ "$output" = 0 ]
         run grep -c -- '--cov[ =]' "$FAKE_ARGS_LOG"
         [ "$output" = 0 ]
@@ -259,7 +327,7 @@ run_shard() {
         [[ $output == *"shard $k: coverage sealed"* ]] || false
     done
     [ "$(wc -l <"$FAKE_ARGS_LOG")" -ge 1 ]
-    run grep -vc -- ' -p no:cacheprovider --cov --cov-report= --cov-fail-under=0 -m ' "$FAKE_ARGS_LOG"
+    run grep -vcE -- ' -p no:cacheprovider( -n auto --dist loadgroup)? --cov --cov-report= --cov-fail-under=0( --cov-append)? -m ' "$FAKE_ARGS_LOG"
     [ "$output" = 0 ]
     run grep -c -- '--no-cov' "$FAKE_ARGS_LOG"
     [ "$output" = 0 ]

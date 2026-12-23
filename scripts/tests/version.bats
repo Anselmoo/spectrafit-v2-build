@@ -40,6 +40,22 @@ pyproject() {
     done
 }
 
+@test "next_version wins over the derived base, a malformed one is refused" {
+    for v in 0.1.3 0.2.0rc1; do
+        pyproject "$v"
+        printf '\n[tool.spectrafit]\nnext_version = "0.2.0"\n' >>"$BATS_TEST_TMPDIR/pyproject.toml"
+        run python3 -I "$ROOT/scripts/py/version.py" base "$BATS_TEST_TMPDIR/pyproject.toml"
+        [ "$status" -eq 0 ]
+        [ "$output" = 0.2.0 ]
+    done
+    run python3 -I "$ROOT/scripts/py/version.py" base "$BATS_TEST_TMPDIR/pyproject.toml" 9.9.9
+    [ "$output" = 9.9.9 ]
+    pyproject 0.1.3
+    printf '\n[tool.spectrafit]\nnext_version = "0.2"\n' >>"$BATS_TEST_TMPDIR/pyproject.toml"
+    run python3 -I "$ROOT/scripts/py/version.py" base "$BATS_TEST_TMPDIR/pyproject.toml"
+    [ "$status" -eq 1 ]
+}
+
 @test "a non-empty override wins and an empty one is ignored" {
     pyproject 0.1.3
     run python3 -I "$ROOT/scripts/py/version.py" base "$BATS_TEST_TMPDIR/pyproject.toml" 9.9.9
