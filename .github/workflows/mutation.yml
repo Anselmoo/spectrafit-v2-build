@@ -23,9 +23,11 @@ name: Mutation
 #              result-part-<k>.age the result files and the log, sealed
 #            counts and sealed files are kept 3 days; the job fails when exit
 #            is not 0 or the part was stopped
-#   summary  fails on a missing or malformed counts file, any exit other than 0
-#            or fewer judged than planned mutants; prints one line per part
-#            and a verdict
+#   summary  fails on a missing or malformed counts file, any exit other than 0,
+#            a stopped part, a part without mutants or judged and planned
+#            counts that differ; prints one line per part and a verdict. The
+#            verdict covers the chosen parts only; the plan job prints how
+#            many of the project's parts these are
 #
 # Parts appear as numbers only; their names are private and are resolved on the
 # runner. A part ends itself 15 minutes before the job's timeout, so that a

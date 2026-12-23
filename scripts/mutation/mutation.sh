@@ -28,11 +28,12 @@ set -euo pipefail
 #   seal        pack the result files that exist and the log and seal them as
 #               public/result-part-<k>.age; the plaintext is deleted
 #   verdict-stats, verdict
-#               fail this job when its counts file is missing or malformed or
-#               its exit is not 0 (after the uploads)
+#               fail this job when its counts file is missing or malformed,
+#               its exit is not 0 or the part was stopped (after the uploads)
 #   summary DIR (summary job) one line per part with its numbers, the totals
 #               and a verdict; fails on a missing or malformed file, an exit
-#               other than 0, or fewer judged than planned mutants
+#               other than 0, a stopped part, a part without mutants, or
+#               judged and planned counts that differ
 #   cleanup     remove ~/.netrc
 #
 # The public log carries part numbers, exit codes, durations and counts only.

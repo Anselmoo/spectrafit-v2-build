@@ -10,6 +10,30 @@ encrypts and authenticates the file. The caller keeps the output in a private
 file. Exit codes: 0 printed, 2 usage error or an empty secret.
 """
 
+# The bech32 code (polymod, bech32) is adapted from the reference implementation
+# https://github.com/sipa/bech32/blob/ef0181a25c644e0404180d977da19f7c5d441f89/ref/python/segwit_addr.py
+# (specification: BIP 173), which carries this notice:
+#
+# Copyright (c) 2017, 2020 Pieter Wuille
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+
 import hashlib
 import hmac
 import os
@@ -20,6 +44,7 @@ CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
 
 def polymod(values):
+    """Return the bech32 checksum state after the 5-bit VALUES."""
     chk = 1
     for value in values:
         top = chk >> 25
@@ -30,6 +55,7 @@ def polymod(values):
 
 
 def bech32(hrp, raw):
+    """Return the bytes RAW as a bech32 string with the prefix HRP."""
     bits = "".join(f"{byte:08b}" for byte in raw)
     bits += "0" * (-len(bits) % 5)
     data = [int(bits[i : i + 5], 2) for i in range(0, len(bits), 5)]
@@ -40,6 +66,7 @@ def bech32(hrp, raw):
 
 
 def main():
+    """Print the identity for CONTEXT and return the exit code."""
     secret = os.environ.get("CARRY_SECRET", "")
     if len(sys.argv) != 2 or not sys.argv[1] or not secret:
         print("usage: CARRY_SECRET=... carry_identity.py CONTEXT", file=sys.stderr)

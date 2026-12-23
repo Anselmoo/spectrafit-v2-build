@@ -15,6 +15,7 @@ import sys
 
 
 def parts(path):
+    """Return the names in the PARTS of PATH; raise when the list is unusable."""
     found = runpy.run_path(path)["PARTS"]
     names = [name for name in found if re.fullmatch(r"[a-z][a-z0-9_-]*", name)]
     if not names or len(names) != len(found) or len(set(names)) != len(names):
@@ -23,6 +24,7 @@ def parts(path):
 
 
 def main():
+    """Print the count or one name and return the exit code."""
     args = sys.argv[1:]
     if not (len(args) == 2 and args[0] == "count") and not (
         len(args) == 3 and args[0] == "name" and args[2].isdecimal()

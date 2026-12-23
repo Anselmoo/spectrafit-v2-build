@@ -269,7 +269,7 @@ part_file() {
     [ "$status" -eq 1 ]
     [[ $output == *"part 0 missing"* ]] || false
     local bad
-    for bad in "0 1 4 4 0 0" "0 124 4 2 0 1" "0 0 4 3 0 0" "0 0 0 0 0 0"; do
+    for bad in "0 1 4 4 0 0" "0 124 4 2 0 1" "0 0 4 4 0 1" "0 0 4 3 0 0" "0 0 4 5 0 0" "0 0 0 0 0 0"; do
         # shellcheck disable=SC2086 # one word per field
         part_file $bad
         MATRIX='[0]' run step summary "$BATS_TEST_TMPDIR/c"

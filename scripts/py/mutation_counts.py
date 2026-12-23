@@ -5,8 +5,7 @@ Usage: mutation_counts.py DIR   (DIR is the mutants/ directory of the run)
 Prints four lines: planned= (`mutants:` of part.txt), judged= and survived=
 (lines of results.txt, "    <name>: <status>") and stopped= (1 when stopped.txt
 exists). judged leaves out the statuses of a mutant that was not tried;
-survived counts every tried mutant that was not detected, as the project's own
-gate does. A missing file counts as 0. An unknown status or line fails: the
+survived counts every tried mutant that was not detected. A missing file counts as 0. An unknown status or line fails: the
 format changed and the numbers would be wrong. No name is ever printed.
 Exit codes: 0 printed, 1 an unreadable or unknown format, 2 usage error.
 """
@@ -21,10 +20,12 @@ NOT_TRIED = {"not checked", "skipped", "check was interrupted by user"}
 
 
 def read(path):
+    """Return the lines of PATH, none if it does not exist."""
     return path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
 
 
 def main():
+    """Print the counts of DIR and return the exit code."""
     if len(sys.argv) != 2:
         print("usage: mutation_counts.py DIR", file=sys.stderr)
         return 2
