@@ -3,8 +3,8 @@
 Usage:
     python3 -I manifest.py DIR N
 
-DIR must hold ``manifest.json`` whose integer field ``shards`` equals N, and
-``shard-<k>.json`` for every k in 0..N-1. Only the two numbers and the
+DIR must hold ``manifest.json`` whose list ``shards`` names ``shard-<k>.json``
+for k = 0..N-1 in this order, and each of these files. Only the two numbers and the
 missing shard indices are printed; no other manifest field is read or
 printed, since they may name private software versions.
 
@@ -29,13 +29,15 @@ def problems(directory: pathlib.Path, wanted: int) -> list[str]:
     """
     try:
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return ["manifest.json is missing or not JSON"]
     found = manifest.get("shards") if isinstance(manifest, dict) else None
-    if not isinstance(found, int) or isinstance(found, bool):
-        return ["manifest.json has no integer shards field"]
-    if found != wanted:
-        return [f"manifest.json names {found} shards, the input asks for {wanted}"]
+    if not isinstance(found, list):
+        return ["manifest.json has no list of shards"]
+    if len(found) != wanted:
+        return [f"manifest.json names {len(found)} shards, the input asks for {wanted}"]
+    if found != [f"shard-{k}.json" for k in range(wanted)]:
+        return ["manifest.json does not list shard-0.json, shard-1.json, ... in order"]
     missing = [k for k in range(wanted) if not (directory / f"shard-{k}.json").is_file()]
     if missing:
         return ["shard files missing for: " + " ".join(str(k) for k in missing)]

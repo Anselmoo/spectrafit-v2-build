@@ -8,18 +8,23 @@ set -euo pipefail
 #
 #   plan     (plan job) read the inputs, resolve insider_ref to one commit
 #            SHA, and check the committed shard directory there: manifest.json
-#            must name exactly `shards` shards and shard-<k>.json must exist
+#            must list exactly `shards` shards and shard-<k>.json must exist
 #            for each k (scripts/py/manifest.py). Sets the outputs `sha` and
 #            `matrix` ([0..shards-1])
 #   prepare  (shard job) fetch the project at SHA into ./downstream and
 #            install it (scripts/lib/downstream.sh)
-#   work     copy the shard directory to a private work directory and run
-#            SLURM_ARRAY_TASK_ID=<k> python -I -m <WORKER_MODULE> --shard-dir
-#            <work dir> with all output to a private log. Writes
+#   work     copy the shard directory to a private work directory and run the
+#            worker module with SPECTRAFIT_RUN_MANIFEST=<work dir>/manifest.json
+#            and SLURM_ARRAY_TASK_ID=<k>, all output to a private log. The
+#            module is WORKER_MODULE (python -I -m), or the one the committed
+#            file <shard_dir>/worker names (python -m, run from the
+#            checkout). GITHUB_OUTPUT, GITHUB_ENV, GITHUB_PATH and
+#            GITHUB_STEP_SUMMARY point at private files for the worker, so it
+#            cannot write to the public run page or later steps. Writes
 #            public/status-shard-<k>.txt (shard, shards, worker_exit,
 #            result 0|1). A failing item is a row of the result, not a
 #            failure; only a missing result file (a lost shard) fails the job
-#   seal     seal result-<k>.json to keys/results.age.pub as
+#   seal     seal results/result-<k>.json to keys/results.age.pub as
 #            public/result-shard-<k>.age; the plaintext is deleted
 #   summary DIR
 #            (summary job) fail when the sealed result of any shard is missing
@@ -64,6 +69,7 @@ check_shard_dir() {
     [[ -d $dir ]] || die "shard_dir does not exist at this commit (it must be committed)"
     report=$(python3 -I "$py/manifest.py" "$dir" "$SHARDS") || rc=$?
     [[ $rc == 0 ]] || die "${report:-manifest check failed}"
+    worker_args "$dir"
 }
 
 step_plan() {
@@ -94,6 +100,17 @@ step_prepare() {
     say "shard $SHARD of $SHARDS prepared"
 }
 
+# Set WORKER to the interpreter arguments of the worker of the shard directory $1.
+worker_args() {
+    local file="$1/worker" module
+    WORKER=(-I -m "$WORKER_MODULE")
+    [[ -e $file || -L $file ]] || return 0
+    [[ -f $file && ! -L $file ]] || die "the worker file must be a regular file"
+    module=$(<"$file")
+    [[ $module =~ ^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$ ]] || die "the worker file must hold one module name"
+    WORKER=(-m "$module")
+}
+
 step_work() {
     local priv work rc=0 result=0
     read_inputs
@@ -101,11 +118,13 @@ step_work() {
     check_shard_dir "downstream/$SHARD_DIR"
     priv=$(private_dir shard)
     work="$priv/work"
-    mkdir -p "$work"
+    mkdir -p "$work/results"
     cp "downstream/$SHARD_DIR/manifest.json" "downstream/$SHARD_DIR/shard-$SHARD.json" "$work/"
-    (cd downstream && export SLURM_ARRAY_TASK_ID="$SHARD" && run_quiet "$priv/worker.log" \
-        .venv/bin/python -I -m "$WORKER_MODULE" --shard-dir "$work") || rc=$?
-    [[ ! -f $work/result-$SHARD.json ]] || result=1
+    (cd downstream && export SLURM_ARRAY_TASK_ID="$SHARD" SPECTRAFIT_RUN_MANIFEST="$work/manifest.json" &&
+        run_quiet "$priv/worker.log" env "GITHUB_OUTPUT=$priv/output" "GITHUB_ENV=$priv/env" \
+            "GITHUB_PATH=$priv/path" "GITHUB_STEP_SUMMARY=$priv/step-summary" \
+            .venv/bin/python "${WORKER[@]}") || rc=$?
+    [[ ! -f $work/results/result-$SHARD.json ]] || result=1
     printf 'format=1\nshard=%s\nshards=%s\nworker_exit=%s\nresult=%s\n' "$SHARD" "$SHARDS" "$rc" "$result" \
         >"$(public_dir)/status-shard-$SHARD.txt"
     say "shard $SHARD: worker exit $rc, result file $([[ $result == 1 ]] && echo present || echo missing)"
@@ -115,7 +134,7 @@ step_work() {
 step_seal() {
     local file
     is_uint "${SHARD:-}" || die "shard index is not set"
-    file="$RUNNER_TEMP/private/shard/work/result-$SHARD.json"
+    file="$RUNNER_TEMP/private/shard/work/results/result-$SHARD.json"
     [[ -f $file ]] || die "shard $SHARD has no result file to seal"
     seal "$file" "$(public_dir)/result-shard-$SHARD.age"
     say "shard $SHARD: result sealed"

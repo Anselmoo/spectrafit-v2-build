@@ -8,7 +8,9 @@ load helpers
 shard_dir() {
     local n=$1 count=$2 k=0
     mkdir -p "$BATS_TEST_TMPDIR/work/downstream/runs/a"
-    printf '{"shards": %s, "note": "private-marker"}' "$n" \
+    python3 -I -c 'import json, sys
+names = [f"shard-{k}.json" for k in range(int(sys.argv[1]))]
+print(json.dumps({"shards": names, "note": "private-marker"}))' "$n" \
         >"$BATS_TEST_TMPDIR/work/downstream/runs/a/manifest.json"
     while ((k < count)); do
         printf '{"shard": %s, "payload": "private-marker"}' "$k" >"$BATS_TEST_TMPDIR/work/downstream/runs/a/shard-$k.json"
@@ -65,7 +67,7 @@ work_and_seal() {
         [[ $output != *private-marker* ]] || false
     done
     [ "$(head -n 1 "$RUNNER_TEMP/public/result-shard-1.age")" = age-encryption.org/v1 ]
-    [ ! -e "$RUNNER_TEMP/private/shard/work/result-1.json" ]
+    [ ! -e "$RUNNER_TEMP/private/shard/work/results/result-1.json" ]
     run grep -l private-marker "$RUNNER_TEMP"/public/*
     [ "$status" -eq 1 ]
     run "$ROOT/scripts/shards/worker.sh" summary "$RUNNER_TEMP/public"
@@ -87,6 +89,59 @@ work_and_seal() {
     [ "$status" -eq 1 ]
     [[ $output == *"shard 1: sealed result missing (shard lost)"* ]] || false
     [[ $output == *"1 of 3 shards lost"* ]] || false
+}
+
+@test "a committed worker file names the module, anything else in it is refused" {
+    setup_run
+    export FAKE_ARGS="$BATS_TEST_TMPDIR/args"
+    # shellcheck disable=SC2016 # $1 and $2 expand in the inner bash, not here
+    local work='cd "$1" && SHARD=0 "$2/scripts/shards/worker.sh" work'
+    run bash -c "$work" _ "$BATS_TEST_TMPDIR/work" "$ROOT"
+    [ "$status" -eq 0 ]
+    echo mod_a.worker_b >"$BATS_TEST_TMPDIR/work/downstream/runs/a/worker"
+    run bash -c "$work" _ "$BATS_TEST_TMPDIR/work" "$ROOT"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$FAKE_ARGS")" = "$(printf '%s\n' '-I -m spectrafit.fitting._worker' '-m mod_a.worker_b')" ]
+    echo 'mod_a.x; private-marker' >"$BATS_TEST_TMPDIR/work/downstream/runs/a/worker"
+    run bash -c "$work" _ "$BATS_TEST_TMPDIR/work" "$ROOT"
+    [ "$status" -eq 1 ]
+    [[ $output == *"the worker file must hold one module name"* ]] || false
+    [[ $output != *private-marker* ]] || false
+    rm "$BATS_TEST_TMPDIR/work/downstream/runs/a/worker"
+    ln -s missing "$BATS_TEST_TMPDIR/work/downstream/runs/a/worker"
+    run bash -c "$work" _ "$BATS_TEST_TMPDIR/work" "$ROOT"
+    [ "$status" -eq 1 ]
+    [[ $output == *"the worker file must be a regular file"* ]] || false
+}
+
+@test "the worker cannot write to the public runner files, and its module name is not printed" {
+    local f
+    setup_run
+    for f in GITHUB_OUTPUT GITHUB_ENV GITHUB_PATH GITHUB_STEP_SUMMARY; do
+        export "$f=$BATS_TEST_TMPDIR/public-$f"
+        : >"$BATS_TEST_TMPDIR/public-$f"
+    done
+    echo mod_a.worker_b >"$BATS_TEST_TMPDIR/work/downstream/runs/a/worker"
+    # shellcheck disable=SC2016 # $1 and $2 expand in the inner bash, not here
+    run bash -c 'cd "$1" && SHARD=0 "$2/scripts/shards/worker.sh" work' _ "$BATS_TEST_TMPDIR/work" "$ROOT"
+    [ "$status" -eq 0 ]
+    [[ $output != *worker_b* ]] || false
+    run grep -l private-marker "$BATS_TEST_TMPDIR"/public-*
+    [ "$status" -eq 1 ]
+}
+
+@test "manifest: a number, another order or a foreign name is refused without printing it" {
+    local d="$BATS_TEST_TMPDIR/m" shards
+    mkdir -p "$d"
+    echo '{}' >"$d/shard-0.json"
+    echo '{}' >"$d/shard-1.json"
+    for shards in 2 '["shard-1.json", "shard-0.json"]' '["shard-0.json", "private-marker"]'; do
+        printf '{"shards": %s}' "$shards" >"$d/manifest.json"
+        run python3 -I "$ROOT/scripts/py/manifest.py" "$d" 2
+        [ "$status" -eq 1 ]
+        [[ $output == "manifest.json "* ]] || false
+        [[ $output != *private-marker* && $output != *Traceback* ]] || false
+    done
 }
 
 @test "shard_dir must be runs/<name>" {
