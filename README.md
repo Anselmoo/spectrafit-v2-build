@@ -10,6 +10,7 @@ runner are encrypted to the owner's key (`keys/results.age.pub`).
 | `pytest-shards.yml` | a test suite split over parallel runners |
 | `run-shards.yml` | a batch of shard jobs, like a job array |
 | `gates.yml` | named check gates, one runner each |
+| `mutation.yml` | a mutation run split into numbered parts, on demand |
 | `core-check.yml` | core's Rust and Python tests at one commit on Linux and macOS, on demand |
 | `checks.yml` | shellcheck and bats for `scripts/` |
 

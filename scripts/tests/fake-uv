@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Stand-in for `uv run -q --no-sync pytest ...` in the shard tests and for
-# `uv run --locked poe ci-gate NAME` in the gate tests; no real project,
-# pytest or poe is involved.
+# `uv run --locked poe ci-gate NAME` in the gate tests and for `uv run
+# --no-sync poe mutate-stats|mutate ...` in the mutation tests; no real
+# project, pytest or poe is involved.
 #
 # With `poe ci-gate NAME` it prints a private marker line with NAME, BASE_SHA,
 # UV_NO_SYNC and its arguments, appends a marker to each runner file
 # (GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, GITHUB_ENV, GITHUB_PATH) that is set,
 # and exits $FAKE_GATE_EXIT (default 0).
+#
+# With `poe mutate-stats` it writes mutants/mutmut-stats.json, with `poe mutate`
+# the result files of a part: $FAKE_RESULTS as results.txt (default one killed
+# and one survived mutant), part.txt with $FAKE_PLANNED mutants (default 2) and,
+# when $FAKE_STOPPED is set, stopped.txt. Both print a private marker with their
+# arguments, write to the runner files as above and exit $FAKE_MUTATE_EXIT
+# (default 0); `poe mutate` exits 9 without the stats file.
 #
 # With --collect-only it prints the ids of $FAKE_IDS (one per line), an empty
 # line and the "N tests collected" footer, as pytest -q does. Otherwise it
@@ -23,15 +31,38 @@ set -euo pipefail
 # replace the exit code of that pass; $FAKE_NO_JUNIT names a pass that writes
 # no report; $FAKE_LOSE names a pass that leaves its first id out.
 
-if [[ " $* " == *" poe ci-gate "* ]]; then
-    printf 'gate-private-marker gate=%s base=%s nosync=%s args=%s\n' \
-        "${*: -1}" "${BASE_SHA-unset}" "${UV_NO_SYNC:-}" "$*"
+mark_runner_files() {
+    local f
     for f in "${GITHUB_STEP_SUMMARY:-}" "${GITHUB_OUTPUT:-}" "${GITHUB_ENV:-}" "${GITHUB_PATH:-}"; do
         if [[ -n $f ]]; then
             printf 'runner-file-private-marker=1\n' >>"$f"
         fi
     done
+}
+
+if [[ " $* " == *" poe ci-gate "* ]]; then
+    printf 'gate-private-marker gate=%s base=%s nosync=%s args=%s\n' \
+        "${*: -1}" "${BASE_SHA-unset}" "${UV_NO_SYNC:-}" "$*"
+    mark_runner_files
     exit "${FAKE_GATE_EXIT:-0}"
+fi
+
+if [[ " $* " == *" poe mutate"* ]]; then
+    printf 'mutation-private-marker args=%s\n' "$*"
+    mark_runner_files
+    mkdir -p mutants
+    if [[ " $* " == *" poe mutate-stats "* ]]; then
+        printf '{"stats-private-marker": 1}\n' >mutants/mutmut-stats.json
+        exit "${FAKE_MUTATE_EXIT:-0}"
+    fi
+    [[ -s mutants/mutmut-stats.json ]] || exit 9
+    printf '%s\n' "${FAKE_RESULTS-    m.private__mutmut_1: killed
+    m.private__mutmut_2: survived}" >mutants/results.txt
+    printf 'part: private\nmutants: %s\n' "${FAKE_PLANNED:-2}" >mutants/part.txt
+    if [[ -n ${FAKE_STOPPED:-} ]]; then
+        printf 'stopped: step limit\n' >mutants/stopped.txt
+    fi
+    exit "${FAKE_MUTATE_EXIT:-0}"
 fi
 
 ids_file=
