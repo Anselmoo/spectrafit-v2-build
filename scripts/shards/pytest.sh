@@ -19,8 +19,9 @@ set -euo pipefail
 #            with sha256(id) mod SHARDS == SHARD, written as a pytest @file.
 #            Every shard collects for itself, and the summary checks that all
 #            saw the same list
-#   run      pytest @<args file> in two passes: `(<marks>) and not serial` with -n auto (one worker per
-#            processor), then `(<marks>) and serial` in one process. A pass
+#   run      pytest @<args file> in two passes: `(<marks>) and not serial` with -n auto --dist
+#            loadgroup (one worker per processor, tests of one xdist_group on
+#            one worker), then `(<marks>) and serial` in one process. A pass
 #            that selects no test (pytest exit 5 and an empty JUnit) counts
 #            as passed; the verdict still needs every assigned test to have run. The JUnit of
 #            both passes is joined, the second appends to the coverage data.
@@ -174,7 +175,7 @@ step_run() {
             : >"$priv/coverage.dat"
         fi
     else
-        run_pass parallel "($MARKS) and not serial" -n auto "${cov[@]}" || rc=$?
+        run_pass parallel "($MARKS) and not serial" -n auto --dist loadgroup "${cov[@]}" || rc=$?
         if [[ $COVERAGE == 1 ]]; then
             cov+=(--cov-append)
         fi

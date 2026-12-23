@@ -219,7 +219,7 @@ run_shard() {
         run run_shard "$k"
         [ "$status" -eq 0 ]
     done
-    [ "$(grep -cE -- ' -n auto .* -m \(not slow\) and not serial ' "$FAKE_ARGS_LOG")" -eq 3 ]
+    [ "$(grep -cE -- ' -n auto --dist loadgroup .* -m \(not slow\) and not serial ' "$FAKE_ARGS_LOG")" -eq 3 ]
     [ "$(grep -v -- ' -n auto ' "$FAKE_ARGS_LOG" | grep -cE -- ' --cov-append -m \(not slow\) and serial ')" -eq 3 ]
     run "$ROOT/scripts/shards/pytest.sh" summary "$RUNNER_TEMP/public"
     [ "$status" -eq 0 ]
@@ -308,7 +308,7 @@ run_shard() {
             [ "$status" -eq 0 ]
         done
         [ "$(wc -l <"$FAKE_ARGS_LOG")" -ge 1 ]
-        run grep -vcE -- ' -p no:cacheprovider( -n auto)? --no-cov -m ' "$FAKE_ARGS_LOG"
+        run grep -vcE -- ' -p no:cacheprovider( -n auto --dist loadgroup)? --no-cov -m ' "$FAKE_ARGS_LOG"
         [ "$output" = 0 ]
         run grep -c -- '--cov[ =]' "$FAKE_ARGS_LOG"
         [ "$output" = 0 ]
@@ -327,7 +327,7 @@ run_shard() {
         [[ $output == *"shard $k: coverage sealed"* ]] || false
     done
     [ "$(wc -l <"$FAKE_ARGS_LOG")" -ge 1 ]
-    run grep -vcE -- ' -p no:cacheprovider( -n auto)? --cov --cov-report= --cov-fail-under=0( --cov-append)? -m ' "$FAKE_ARGS_LOG"
+    run grep -vcE -- ' -p no:cacheprovider( -n auto --dist loadgroup)? --cov --cov-report= --cov-fail-under=0( --cov-append)? -m ' "$FAKE_ARGS_LOG"
     [ "$output" = 0 ]
     run grep -c -- '--no-cov' "$FAKE_ARGS_LOG"
     [ "$output" = 0 ]
