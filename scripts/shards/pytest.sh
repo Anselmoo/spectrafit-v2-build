@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Steps of pytest-shards.yml: the downstream project's pytest set split into
-# SHARDS serial runs on separate runners, with public counts and sealed JUnit.
+# SHARDS runs on separate runners, with public counts and sealed JUnit.
 #
 # Usage: pytest.sh plan|prepare|collect|run|seal|verdict|summary DIR|cleanup
 #
@@ -19,8 +19,13 @@ set -euo pipefail
 #            with sha256(id) mod SHARDS == SHARD, written as a pytest @file.
 #            Every shard collects for itself, and the summary checks that all
 #            saw the same list
-#   run      pytest @<args file> -m <marks>, serial (no -n), all output and the
-#            JUnit in the private directory; a shard with no ids runs nothing.
+#   run      pytest @<args file> in two passes: `(<marks>) and not serial` with -n auto (one worker per
+#            processor), then `(<marks>) and serial` in one process. A pass
+#            that selects no test (pytest exit 5 and an empty JUnit) counts
+#            as passed; the verdict still needs every assigned test to have run. The JUnit of
+#            both passes is joined, the second appends to the coverage data.
+#            All output and the JUnit stay in the private directory; a shard
+#            with no ids runs nothing.
 #            With coverage=0 pytest runs with --no-cov; with coverage=1 with
 #            --cov --cov-report= --cov-fail-under=0 (the project's own cov
 #            options, no report, no total check per shard) and COVERAGE_FILE
@@ -138,8 +143,22 @@ step_collect() {
     say "shard $SHARD: collected $(value_of collected "$priv/collect.part"), assigned $(value_of assigned "$priv/collect.part")"
 }
 
+# run_pass NAME MARKS PYTEST_ARG...: one pass over this shard's ids; pytest's exit code, 0 when it selected no test.
+run_pass() {
+    local name=$1 marks=$2 rc=0
+    shift 2
+    (cd downstream && run_quiet "$priv/pytest-$name.log" env COVERAGE_FILE="$priv/coverage.dat" \
+        uv run -q --no-sync pytest "@$priv/args.txt" -q -p no:cacheprovider "$@" \
+        -m "$marks" --junitxml="$priv/junit-$name.xml") || rc=$?
+    if [[ $rc == 5 ]] && [[ $(python3 -I "$py/junit_counts.py" "$priv/junit-$name.xml" | head -n 1) == tests=0 ]]; then
+        rc=0
+    fi
+    [[ $rc == 0 ]] || say "shard $SHARD: the $name pass exited $rc"
+    return "$rc"
+}
+
 step_run() {
-    local priv counts_file assigned rc=0 crc=0 counts cov=() arg
+    local priv counts_file assigned rc=0 src=0 crc=0 counts cov=() arg
     read_inputs
     check_shard_env
     priv=$(private_dir shard)
@@ -155,10 +174,16 @@ step_run() {
             : >"$priv/coverage.dat"
         fi
     else
-        (cd downstream && run_quiet "$priv/pytest.log" env COVERAGE_FILE="$priv/coverage.dat" \
-            uv run -q --no-sync pytest "@$priv/args.txt" -q -p no:cacheprovider "${cov[@]}" \
-            -m "$MARKS" --junitxml="$priv/junit.xml") || rc=$?
-        counts=$(python3 -I "$py/junit_counts.py" "$priv/junit.xml") || crc=$?
+        run_pass parallel "($MARKS) and not serial" -n auto "${cov[@]}" || rc=$?
+        if [[ $COVERAGE == 1 ]]; then
+            cov+=(--cov-append)
+        fi
+        run_pass serial "($MARKS) and serial" "${cov[@]}" || { src=$?; [[ $rc != 0 ]] || rc=$src; }
+        python3 -I "$py/junit_merge.py" "$priv/junit.xml" \
+            "$priv/junit-parallel.xml" "$priv/junit-serial.xml" || crc=$?
+        if [[ $crc == 0 ]]; then
+            counts=$(python3 -I "$py/junit_counts.py" "$priv/junit.xml") || crc=$?
+        fi
         if [[ $crc != 0 ]]; then
             counts=$'tests=0\nfailures=0\nerrors=1\nskipped=0'
             warn "shard $SHARD: pytest exited $rc without a JUnit report"
@@ -176,6 +201,7 @@ step_seal() {
     local priv
     check_shard_env_light
     priv=$(private_dir shard)
+    rm -f "$priv/junit-parallel.xml" "$priv/junit-serial.xml" "$priv"/coverage.dat.*
     [[ -f $priv/junit.xml ]] || die "shard $SHARD has no JUnit report to seal"
     seal "$priv/junit.xml" "$(public_dir)/junit-shard-$SHARD.age"
     say "shard $SHARD: JUnit sealed"

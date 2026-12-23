@@ -1,7 +1,7 @@
 name: Pytest shards
 
 # Runs the downstream project's pytest set at one commit, split into `shards`
-# serial runs on separate GitHub-hosted runners, with nothing published that
+# runs on separate GitHub-hosted runners, with nothing published that
 # relates to the private source. Steps are scripts/shards/pytest.sh; its header has the
 # details.
 #
@@ -17,7 +17,8 @@ name: Pytest shards
 #            instead of skipping it,
 #            collect with the same -m expression as every
 #            other shard, keep the ids with sha256(id) mod shards == k, run
-#            them serially, and upload
+#            them on all processors of the runner (tests marked
+#            serial afterwards, in one process), and upload
 #              counts-shard-<k>       plaintext integers and the sha256 of the
 #                                     collected id list (no ids)
 #              junit-shard-<k>.age    the JUnit sealed with age
