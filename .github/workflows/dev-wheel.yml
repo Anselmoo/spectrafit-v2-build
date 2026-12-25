@@ -2,9 +2,10 @@ name: Dev wheel
 
 # Builds CPython 3.13 dev wheels of spectrafit-core at an exact commit and
 # uploads them to the private package registry: macOS arm64 (native, on
-# macos-latest) and Linux x86_64 manylinux_2_28 (in the pinned PyO3 maturin
-# image that core's scripts/dev_wheel_build.sh uses, so both Linux paths
-# produce the same kind of wheel). `platforms` picks one or both; use a single
+# macos-latest) and Linux x86_64 manylinux_2_28 (in the PyO3 maturin
+# image and with the rustc that core's scripts/dev_wheel_build.sh pins at that
+# commit, so both Linux paths produce the same kind of wheel). Every wheel must
+# pass core's own `smoke` before the upload. `platforms` picks one or both; use a single
 # platform when the other wheel of that version is already in the registry.
 #
 # Triggers. A schedule (every 30 minutes, at minutes 17 and 47) builds the head
@@ -180,8 +181,6 @@ jobs:
     timeout-minutes: 60
     env:
       PLATFORM: ${{ matrix.platform }}
-      # Same digest as core's scripts/dev_wheel_build.sh.
-      LINUX_IMAGE: ghcr.io/pyo3/maturin@sha256:1c897d72a79c083cdea8829662f7b28e7657cf5b0d7f44fb4231e55998cf52ed
       SHA: ${{ needs.resolve.outputs.sha }}
       VERSION: ${{ needs.resolve.outputs.version }}
       CORE_REPO_URL: ${{ secrets.CORE_REPO_URL }}
@@ -212,7 +211,7 @@ jobs:
       - name: Build wheel (output kept off the log)
         run: scripts/dev-wheel/build.sh wheel
 
-      - name: Check METADATA and the binary's core_sha
+      - name: Check METADATA and core_sha, then run the wheel
         run: scripts/dev-wheel/build.sh verify
 
       - name: Upload to the private registry
