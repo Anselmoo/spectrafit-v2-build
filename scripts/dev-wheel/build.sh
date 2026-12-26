@@ -147,7 +147,7 @@ step_verify() {
     shopt -u nullglob
     [[ ${#wheels[@]} == 1 ]] || die "expected one wheel, got ${#wheels[@]}"
     wheel=${wheels[0]}
-    [[ $(basename "$wheel") =~ ^spectrafit_core-${VERSION//./\\.}-cp313-cp313-${WHEEL_RE}\.whl$ ]] ||
+    [[ $(basename "$wheel") =~ ^spectrafit_core-${VERSION//./\\.}-cp313-${WHEEL_ABI_RE}-${WHEEL_RE}\.whl$ ]] ||
         die "unexpected wheel name $(basename "$wheel")"
     python3 -I "$py/wheel_meta.py" "$wheel" "$VERSION" "$CORE_REPO_URL/-/commit/$SHA" ||
         die "wheel METADATA does not match"
