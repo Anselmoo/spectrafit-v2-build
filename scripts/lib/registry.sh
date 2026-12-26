@@ -15,7 +15,12 @@ set -euo pipefail
 #                             strings (items must not contain quotes or
 #                             backslashes; platform names never do)
 #
+# A cp313 wheel carries the ABI tag cp313 or abi3 (stable ABI): WHEEL_ABI_RE
+# matches both, because core builds the one or the other depending on the commit.
+#
 # Works with bash 3.2: empty arrays are expanded with ${a[@]+"${a[@]}"}.
+
+WHEEL_ABI_RE='(cp313|abi3)'
 
 wheel_regex() {
     case $1 in
@@ -32,7 +37,7 @@ select_missing() {
     MISSING=()
     for p in "$@"; do
         wheel_regex "$p" || return 1
-        if grep -Eq "spectrafit_core-${ver//./\\.}-cp313-cp313-${WHEEL_RE}\.whl" "$page"; then
+        if grep -Eq "spectrafit_core-${ver//./\\.}-cp313-${WHEEL_ABI_RE}-${WHEEL_RE}\.whl" "$page"; then
             PRESENT+=("$p")
         else
             MISSING+=("$p")

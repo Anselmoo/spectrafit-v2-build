@@ -40,6 +40,13 @@ export -f select_and_show
     [ "${lines[2]}" = '[]' ]
 }
 
+@test "a stable-ABI wheel counts as present" {
+    index "spectrafit_core-$V-cp313-abi3-macosx_11_0_arm64.whl" \
+        "spectrafit_core-$V-cp313-abi3-manylinux_2_28_x86_64.whl"
+    run in_lib registry select_and_show "$BATS_TEST_TMPDIR/index.html" "$V" macos linux
+    [ "${lines[1]}" = "missing=" ]
+}
+
 @test "another version, Python or architecture does not count" {
     index "spectrafit_core-0.1.4.dev20261125183534-cp313-cp313-manylinux_2_28_x86_64.whl" \
         "spectrafit_core-$V-cp312-cp312-manylinux_2_28_x86_64.whl" \

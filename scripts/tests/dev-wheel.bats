@@ -78,10 +78,11 @@ refused() {
 }
 
 # A wheel with the right METADATA and core_sha; core's `smoke` exits $1.
+# $2 is the ABI tag of its name (default cp313).
 verify() {
     VERSION=0.2.0.dev20260101000000
     SHA=$(printf 'b%.0s' {1..40})
-    WHEEL="dist/spectrafit_core-$VERSION-cp313-cp313-manylinux_2_28_x86_64.whl"
+    WHEEL="dist/spectrafit_core-$VERSION-cp313-${2:-cp313}-manylinux_2_28_x86_64.whl"
     mkdir -p dist
     python3 -I -c 'import sys, zipfile
 with zipfile.ZipFile(sys.argv[1], "w") as z:
@@ -94,6 +95,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
         'pathlib.Path("smoked").write_text(" ".join(sys.argv[1:]))' "sys.exit($1)" >core/scripts/stamp_dev_version.py
     run env PATH="$W/bin:$PATH" SHA="$SHA" VERSION="$VERSION" WHEEL_RE=manylinux_2_28_x86_64 \
         CORE_REPO_URL=https://core.example RUNNER_TEMP="$W/tmp" "$ROOT/scripts/dev-wheel/build.sh" verify
+    [ -e smoked ] || return 0
     [ "$(cat smoked)" = "smoke $WHEEL" ]
     [[ $output == *"core_sha: $SHA"* ]] || false
     [[ $output != *PRIVATE-SMOKE* ]] || false
@@ -102,10 +104,23 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
 @test "a wheel that passes core's smoke is accepted" {
     verify 0
     [ "$status" -eq 0 ]
+    [ -e smoked ]
 }
 
 @test "a wheel that core's smoke refuses is refused, its output stays private" {
     verify 1
     [ "$status" -eq 1 ]
+    [ -e smoked ]
     [[ $output == *"the wheel failed evaluate, describe or a fit"* ]] || false
+}
+
+@test "a stable-ABI wheel is accepted, any other ABI tag is refused" {
+    verify 0 abi3
+    [ "$status" -eq 0 ]
+    [ -e smoked ]
+    rm -rf dist smoked
+    verify 0 cp312
+    [ "$status" -eq 1 ]
+    [[ $output == *"unexpected wheel name"* ]] || false
+    [ ! -e smoked ]
 }
