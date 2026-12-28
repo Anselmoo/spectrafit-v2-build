@@ -7,9 +7,15 @@ each timed unit fits twice: a control whose true ratio to ``core`` is 2), ``lmfi
 ``scipy-lm``, ``scipy-trf`` or ``reference`` (a fixed work load that fits nothing).
 CASES_DIR holds the ``oracles`` package of a spectrafit-core checkout and nothing
 else (a ``spectrafit_core`` folder beside it would hide the installed program). It
-gives the cases and the adapters, so every program gets the same data, start values
-and bounds. Global searches are left out: they solve another problem
-than a local fit and draw random numbers.
+gives the cases and the adapters, so every program gets the same data and start
+values. ``same_problem`` gives them the same bounds and compiled special functions
+too, which the adapters alone do not. Every program keeps its own way to get
+derivatives: core has exact ones, lmfit and SciPy estimate them, as they do for a user
+who passes a model function.
+
+Left out are cases that are not the same problem for all: global searches (another
+problem than a local fit, with random numbers), robust fits (only core's adapter uses
+a robust loss) and tied parameters (the SciPy adapter ignores the ties).
 
 The worker stays alive and answers one JSON line per request on standard input:
 
@@ -38,8 +44,54 @@ from typing import Any
 KINDS = ("core", "double", "lmfit", "scipy-lm", "scipy-trf", "reference")
 
 
+def same_problem() -> None:
+    """Give all adapters the same bounds and compiled special functions.
+
+    All of them bound widths (from 1e-6), fractions (0 to 1) and the shape parameters of
+    ``SHAPE_BOUNDS``; core's adapter lacks the last ones. They stay, because some shapes
+    are not defined outside, and lmfit gives up when the model returns NaN. SciPy's
+    adapter alone also bounds amplitudes and centers; that is removed. The error
+    functions of ``oracles.models`` call Python once per data point; SciPy has compiled
+    ones with the same values. Fails when the adapters no longer have these parts.
+    """
+    import numpy as np
+    from oracles import models
+    from oracles.backends import _scipy_ls, _spectrafit
+    from scipy import special
+
+    for name in ("_erf", "_erfc"):
+        if not isinstance(getattr(models, name), np.vectorize):
+            raise RuntimeError(f"oracles.models.{name} is not the function to replace")
+        setattr(models, name, getattr(special, name[1:]))
+    param, original = _spectrafit._param, _scipy_ls._bounds_for
+
+    def bounded_param(value: float, name: str) -> Any:
+        if name not in models.SHAPE_BOUNDS:
+            return param(value, name)
+        from spectrafit_core import Parameter
+
+        low, high = models.SHAPE_BOUNDS[name]
+        return Parameter(value=min(max(value, low), high), min=low, max=high)
+
+    _spectrafit._param = bounded_param
+
+    def bounds_for(case: Any) -> Any:
+        found = original(case)
+        names, _, low, high, free = found[:5]
+        for i in free:
+            if names[i].endswith(("_amplitude", "_center")):
+                low[i], high[i] = -math.inf, math.inf
+        return found
+
+    _scipy_ls._bounds_for = bounds_for
+
+
 def load_adapter(kind: str) -> Any:
-    """Return the adapter of ``kind``; ``core-1e-8`` is core with its tolerance set to 1e-8."""
+    """Return the adapter of ``kind``; ``core-1e-8`` is core with its tolerance set to 1e-8.
+
+    To be called once per process, because it calls ``same_problem``.
+    """
+    same_problem()
     if kind in ("core", "double", "core-1e-8"):
         from oracles.backends._spectrafit import SpectraFitBackend
 
@@ -82,7 +134,11 @@ class Program:
             return
         from oracles.cases import build_catalog
 
-        self.cases = {c.id: c for c in build_catalog() if c.solver_hint != "global"}
+        self.cases = {
+            c.id: c
+            for c in build_catalog()
+            if c.solver_hint != "global" and c.category != "robust" and not c.spec.expr_edges
+        }
         self.backend = load_adapter(kind)
 
     def _call(self, case: Any) -> Callable[[], Any]:
@@ -110,8 +166,11 @@ class Program:
             try:
                 call = self._call(case)
                 start = time.perf_counter_ns()
-                chi2 = float(self.backend.extract(call(), case).chi2)
+                raw = call()
                 first = time.perf_counter_ns() - start
+                # From the curve, the same way for all, not the program's own number.
+                curve = self.backend.extract(raw, case).best_fit
+                chi2 = float(((case.y - curve) ** 2).sum())
             except Exception:  # a program that cannot fit a case has no time for it
                 continue
             self.calls[name] = call

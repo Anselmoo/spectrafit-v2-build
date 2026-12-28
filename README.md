@@ -20,6 +20,14 @@ Inputs and required secrets are documented in each workflow's header.
 GitHub pauses scheduled workflows in a public repository after 60 days without activity;
 re-enable it in the Actions tab if that happens.
 
+## What a speed run compares
+
+All programs get the same data, start values and bounds, and the same compiled special
+functions (`same_problem` in `scripts/py/speed_worker.py`). Robust fits, tied parameters and
+global searches are left out, because not every program solves the same problem there. Each
+program keeps its default tolerances and its own derivatives: exact in core, estimated in
+lmfit and SciPy. So a ratio says how long a user waits, not which solver is better.
+
 ## Reading a speed run
 
 The rule of the standard comparison is in `scripts/py/speed_eval.py` and is part of the commit that ran.
@@ -36,6 +44,6 @@ python3 -I scripts/py/speed_names.py reveal result.json names.json
 entered twice equals itself; such a run proves nothing.
 
 With `cases: hard` the result first counts, per family, who solved the fits: finished within the
-limit and not above the chi-square of the true parameters. Times are compared only where both did.
+limit, not above the chi-square of the true parameters, and no program found a better minimum. Times are compared only where both did.
 The families and their numbers are in `scripts/py/speed_hard.py`, the rule is in
 `scripts/py/speed_hard_eval.py`.
