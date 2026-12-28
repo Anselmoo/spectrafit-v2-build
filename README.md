@@ -36,6 +36,6 @@ python3 -I scripts/py/speed_names.py reveal result.json names.json
 entered twice equals itself; such a run proves nothing.
 
 With `cases: hard` the result first counts, per family, who solved the fits: finished within the
-limit and not above the chi-square of the true parameters. Times are compared only where both did.
+limit, not above the chi-square of the true parameters, and no program found a better minimum. Times are compared only where both did.
 The families and their numbers are in `scripts/py/speed_hard.py`, the rule is in
 `scripts/py/speed_hard_eval.py`.

@@ -5,13 +5,16 @@ Usage: python3 -I speed_hard_eval.py OUT_JSON OUT_TEXT MEASURED_JSON...
 Every MEASURED_JSON is the output of speed_hard.py on one runner, with letters for the
 programs. The programs run with their own default settings. The rule, per system:
 
-1. A fit is ``solved`` when it finished within the limit and its chi-square is not above
-   that of the true parameters, which every correct solution of a least-squares problem
-   reaches. This needs no other program as a judge. ``wrong`` is a finished fit above
-   that, ``limit`` a fit that was stopped, ``error`` one that gave no result.
+1. A fit is ``solved`` when it finished within the limit, its chi-square is not above
+   that of the true parameters, and no program found one lower by more than SAME_RESULT
+   (relative). The first bound alone is too lenient: the best fit of p parameters to n
+   points lies about p / n below it, so a second-best minimum can pass. Such a fit is
+   ``near``. ``wrong`` is a finished fit above the bound, ``limit`` a fit that was
+   stopped, ``error`` one that gave no result.
 2. Two programs differ in what they solve when the cases that only one of them solves
    are split too unevenly for chance: exact two-sided sign test, p below ALPHA. The
-   counts per family are shown without a verdict.
+   same per family, with ALPHA divided by the number of families, because effects of
+   opposite sign cancel in the sum.
 3. Times are compared where both solved the case and their chi-square differs by at
    most SAME_RESULT (relative). A runner's value is the geometric mean of its ratios;
    interval and verdict as in speed_eval.py, with the wider MARGIN, because these fits
@@ -37,7 +40,7 @@ from speed_eval import CONFIDENCE, MIN_RUNNERS, interval, verdict
 SAME_RESULT = 1e-4
 MARGIN = 0.10
 ALPHA = 0.01
-STATES = ("solved", "wrong", "limit", "error")
+STATES = ("solved", "near", "wrong", "limit", "error")
 
 Fit = tuple[str, float, float]
 
@@ -45,9 +48,14 @@ Fit = tuple[str, float, float]
 def fits_of(run: dict[str, Any]) -> dict[str, dict[tuple[str, int], Fit]]:
     """Return {program: {case: (state, chi2, ns)}} with the states of rule 1."""
     out: dict[str, dict[tuple[str, int], Fit]] = defaultdict(dict)
+    best: dict[tuple[str, int], float] = {}
+    for family, number, _, state, chi2, _ in run["rows"]:
+        if state == "finished":
+            best[family, number] = min(chi2, best.get((family, number), math.inf))
     for family, number, arm, state, chi2, ns in run["rows"]:
         if state == "finished":
-            state = "solved" if chi2 <= 1.0 else "wrong"
+            reached = chi2 <= best[family, number] * (1 + SAME_RESULT)
+            state = "wrong" if chi2 > 1.0 else "solved" if reached else "near"
         out[arm][family, number] = (state, chi2, ns)
     return out
 
@@ -58,26 +66,35 @@ def sign_test(a: int, b: int) -> float:
     return min(1.0, 2 * sum(math.comb(n, k) for k in range(min(a, b) + 1)) / 2**n)
 
 
+def who(only_a: int, only_b: int, level: float) -> dict[str, Any]:
+    """Apply rule 2 to the numbers of cases that only one program solves."""
+    p, solves = sign_test(only_a, only_b), "no difference shown"
+    if p < level:
+        solves = "a solves more" if only_a > only_b else "b solves more"
+    return {"only_a": only_a, "only_b": only_b, "p": p, "solves": solves}
+
+
 def compare(runs: list[dict[str, Any]], a: str, b: str) -> dict[str, Any]:
     """Compare two programs over the runners of one system; ratio is time b / time a."""
     only = {a: 0, b: 0}
+    split: dict[str, dict[str, int]] = {}
     logs, cases = [], 0
     for run in runs:
         ratios = []
         for case, (state_a, chi_a, ns_a) in run[a].items():
             state_b, chi_b, ns_b = run[b][case]
             if (state_a == "solved") != (state_b == "solved"):
-                only[a if state_a == "solved" else b] += 1
+                winner = a if state_a == "solved" else b
+                only[winner] += 1
+                split.setdefault(case[0], {a: 0, b: 0})[winner] += 1
             elif state_a == "solved" and abs(chi_a - chi_b) <= SAME_RESULT * max(chi_a, chi_b):
                 ratios.append(math.log(ns_b / ns_a))
         if ratios:
             logs.append(statistics.fmean(ratios))
             cases += len(ratios)
-    p = sign_test(only[a], only[b])
-    solves = "no difference shown"
-    if p < ALPHA:
-        solves = "a solves more" if only[a] > only[b] else "b solves more"
-    out: dict[str, Any] = {"a": a, "b": b, "only_a": only[a], "only_b": only[b], "p": p, "solves": solves, "cases": cases}
+    out: dict[str, Any] = {"a": a, "b": b, "cases": cases} | who(only[a], only[b], ALPHA)
+    level = ALPHA / len({family for family, _ in runs[0][a]})
+    out["families"] = {f: who(n[a], n[b], level) for f, n in sorted(split.items())}
     if len(logs) < MIN_RUNNERS:
         return out | {"verdict": "too few common cases"}
     found = interval(logs)
@@ -117,13 +134,13 @@ def table_text(result: dict[str, Any], names: dict[str, str] | None = None) -> s
     show = (names or {}).get
     lines = []
     for system, table in result["systems"].items():
-        lines += [f"{system}, {table['runners']} runners", "", "solved / wrong / stopped at the limit / error"]
+        lines += [f"{system}, {table['runners']} runners", "", "solved / near / wrong / stopped at the limit / error"]
         total: dict[str, list[int]] = {}
         for family, cells in sorted(table["counts"].items()):
             lines.append(family)
             for arm, cell in cells.items():
                 values = [cell[s] for s in STATES]
-                total[arm] = [x + y for x, y in zip(total.get(arm, [0] * 4), values, strict=True)]
+                total[arm] = [x + y for x, y in zip(total.get(arm, [0] * len(STATES)), values, strict=True)]
                 lines.append(f"    {show(arm, arm)}: {' / '.join(map(str, values))}")
         lines.append("all families")
         lines += [f"    {show(arm, arm)}: {' / '.join(map(str, v))}" for arm, v in total.items()]
@@ -140,6 +157,10 @@ def table_text(result: dict[str, Any], names: dict[str, str] | None = None) -> s
                 f"    solved by one only: {p['only_b']} against {p['only_a']}, p {p['p']:.2g}, "
                 f"{solves.get(p['solves'], p['solves'])}",
                 f"    time on {p['cases']} common cases: {time}",
+            ]
+            lines += [
+                f"        {family}: {f['only_b']} against {f['only_a']}, p {f['p']:.2g}, {solves[f['solves']]}"
+                for family, f in p["families"].items() if f["solves"] in solves
             ]
         lines.append("")
     return "\n".join(lines)

@@ -198,19 +198,19 @@ whole() {
 
 @test "hard cases from plan to the sealed result, with who solved them" {
     whole hard
-    [[ $output == *"core dev, tolerance 1e-8: 135 / 0 / 0 / 15"* ]] || false
-    [[ $output == *"lmfit: 0 / 135 / 0 / 15"* ]] || false
+    [[ $output == *"core dev, tolerance 1e-8: 135 / 0 / 0 / 0 / 15"* ]] || false
+    [[ $output == *"lmfit: 0 / 0 / 135 / 0 / 15"* ]] || false
     [[ $output == *"against 135, p "*" solves more"* || $output == *"135 against 0, p "*" solves more"* ]] || false
     [[ $output == *"controls passed"* ]] || false
 }
 
 # hard FILE LETTER=PATTERN:NS...: a runner with one fit per character of PATTERN:
-# s solved, w a wrong minimum, l stopped at the limit.
+# s solved, n second best, w a wrong minimum, l stopped at the limit.
 hard() {
     python3 -I - "$@" <<'P'
 import json, sys
 out, *arms = sys.argv[1:]
-state = {"s": ("finished", 0.97), "w": ("finished", 1.01), "l": ("limit", None)}
+state = {"s": ("finished", 0.97), "n": ("finished", 0.98), "w": ("finished", 1.01), "l": ("limit", None)}
 rows = []
 for arm in arms:
     name, rest = arm.split("=")
@@ -221,11 +221,11 @@ P
 }
 
 @test "the rule for hard cases: who solves more, and times only where both solved" {
-    for i in 1 2 3 4 5; do hard "$BATS_TEST_TMPDIR/m$i.json" A=ssss:100 B=sswl:300 C=sssw:104; done
+    for i in 1 2 3 4 5; do hard "$BATS_TEST_TMPDIR/m$i.json" A=ssss:100 B=snwl:300 C=sssw:104; done
     PY speed_hard_eval "$BATS_TEST_TMPDIR/r.json" "$BATS_TEST_TMPDIR/r.txt" "$BATS_TEST_TMPDIR"/m*.json
     run cat "$BATS_TEST_TMPDIR/r.txt"
-    [[ $output == *"A: 20 / 0 / 0 / 0"*"B: 10 / 5 / 5 / 0"* ]] || false
-    [[ $output == *"B / A"*"0 against 10, p 0.002, A solves more"*"on 10 common cases: 3.000 "*"B slower"* ]] || false
+    [[ $output == *"A: 20 / 0 / 0 / 0 / 0"*"B: 5 / 5 / 5 / 5 / 0"* ]] || false
+    [[ $output == *"B / A"*"0 against 15, p 6.1e-05, A solves more"*"on 5 common cases: 3.000 "*"B slower"*"f: 0 against 15, p 6.1e-05, A solves more"* ]] || false
     # Five cases are too few for a verdict, 4 % is within the margin.
     [[ $output == *"C / A"*"0 against 5, p 0.062, no difference shown"*"1.040 "*"no difference shown"* ]] || false
     rm "$BATS_TEST_TMPDIR/m5.json"
