@@ -45,24 +45,35 @@ KINDS = ("core", "double", "lmfit", "scipy-lm", "scipy-trf", "reference")
 
 
 def same_problem() -> None:
-    """Give all adapters the bounds of core's adapter and compiled special functions.
+    """Give all adapters the same bounds and compiled special functions.
 
-    Core's adapter bounds widths (from 1e-6) and fractions (0 to 1) only. The others add
-    bounds for shape parameters, SciPy's also for amplitudes and centers. The error
+    All of them bound widths (from 1e-6), fractions (0 to 1) and the shape parameters of
+    ``SHAPE_BOUNDS``; core's adapter lacks the last ones. They stay, because some shapes
+    are not defined outside, and lmfit gives up when the model returns NaN. SciPy's
+    adapter alone also bounds amplitudes and centers; that is removed. The error
     functions of ``oracles.models`` call Python once per data point; SciPy has compiled
     ones with the same values. Fails when the adapters no longer have these parts.
     """
     import numpy as np
     from oracles import models
-    from oracles.backends import _scipy_ls
+    from oracles.backends import _scipy_ls, _spectrafit
     from scipy import special
 
     for name in ("_erf", "_erfc"):
         if not isinstance(getattr(models, name), np.vectorize):
             raise RuntimeError(f"oracles.models.{name} is not the function to replace")
         setattr(models, name, getattr(special, name[1:]))
-    models.SHAPE_BOUNDS.clear()  # the adapters share this object
-    original = _scipy_ls._bounds_for
+    param, original = _spectrafit._param, _scipy_ls._bounds_for
+
+    def bounded_param(value: float, name: str) -> Any:
+        if name not in models.SHAPE_BOUNDS:
+            return param(value, name)
+        from spectrafit_core import Parameter
+
+        low, high = models.SHAPE_BOUNDS[name]
+        return Parameter(value=min(max(value, low), high), min=low, max=high)
+
+    _spectrafit._param = bounded_param
 
     def bounds_for(case: Any) -> Any:
         found = original(case)
