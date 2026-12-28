@@ -147,6 +147,12 @@ P
     run PY speed_names reveal "$BATS_TEST_TMPDIR/r.json" "$BATS_TEST_TMPDIR/n.json"
     [ "$status" -eq 1 ]
     [[ $output == *"CONTROL FAILED"*"core 0.1.3 (Linux)"* ]] || false
+    # Too noisy to show that the program equals itself.
+    for i in 1 2 3 4 5; do measured "$BATS_TEST_TMPDIR/m$i.json" cpu "$i" A=2 B=1 C=2 D="1.0$((i % 2 * 5))"; done
+    evaluate
+    run PY speed_names reveal "$BATS_TEST_TMPDIR/r.json" "$BATS_TEST_TMPDIR/n.json"
+    [ "$status" -eq 1 ]
+    [[ $output == *"0.1.3"*"no difference shown"*"CONTROL FAILED"* ]] || false
 }
 
 @test "from plan to the sealed result, without a letter or a time in the log" {

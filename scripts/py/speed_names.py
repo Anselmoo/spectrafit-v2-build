@@ -9,7 +9,8 @@ Usage:
 writes {"names": {letter: program}} to NAMES. ``plan`` writes the plan of
 speed_measure.py for the environments ENVS/old and ENVS/new, with letters only.
 ``reveal`` prints the result of speed_eval.py with the programs' names, after a
-check of the controls: a program entered twice must show no difference to itself.
+check of the controls: for a program entered twice, the whole interval of its ratio
+to itself must lie within the margin of the rule. A run too noisy for that fails too.
 
 Exit codes: 0 done, 1 a control failed (the run proves nothing), 2 usage error.
 """
@@ -51,7 +52,7 @@ def plan(names: dict[str, str], envs: str, cases_dir: str, sessions: int, blocks
 
 
 def failed_controls(result: dict[str, Any], names: dict[str, str]) -> list[str]:
-    """Return the programs that differ from their own second entry, or lack the comparison."""
+    """Return the programs whose second entry is not shown to be equal within the margin."""
     letter = {name: x for x, name in names.items()}
     bad = []
     for again in (n for n in PROGRAMS if n.endswith(" again")):
@@ -59,7 +60,8 @@ def failed_controls(result: dict[str, Any], names: dict[str, str]) -> list[str]:
         pair = sorted((letter[first], letter[again]))
         for system, table in result["systems"].items():
             found = [p for p in table["pairs"] if [p["a"], p["b"]] == pair]
-            if not found or found[0]["verdict"] != "no difference shown":
+            margin = 1 + result["rule"]["margin"]
+            if not found or "low" not in found[0] or found[0]["low"] < 1 / margin or found[0]["high"] > margin:
                 bad.append(f"{first} ({system})")
     return bad
 
@@ -84,7 +86,7 @@ def main(argv: list[str]) -> int:
             if bad:
                 print("CONTROL FAILED, do not use this run: " + ", ".join(bad))
                 return 1
-            print("controls passed: no program differs from its own second entry")
+            print("controls passed: both second entries equal the first within the margin")
         case _:
             print("usage: speed_names.py draw|plan|reveal ...", file=sys.stderr)
             return 2

@@ -13,8 +13,8 @@ name: Speed
 #   evaluate  the comparison over all runners, still under letters
 #
 # Blind: the letters are drawn at random per run. Both cores are entered twice, and
-# a run counts only when neither differs from its own second entry. Artifacts for
-# the owner, sealed to keys/results.age.pub and kept 30 days:
+# a run counts only when it shows each equal to its own second entry within the
+# margin of the rule. Artifacts for the owner, sealed to keys/results.age.pub and kept 30 days:
 #   speed-result  result.age (letters only) and measured.age (single times)
 #   speed-names   names.age: which letter is which program
 # The log of `evaluate` prints the sha256 of the result. Read the result first,

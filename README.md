@@ -32,5 +32,5 @@ age -d -i <identity> -o names.json names.age
 python3 -I scripts/py/speed_names.py reveal result.json names.json
 ```
 
-`reveal` fails when one of the two programs that were entered twice differs from itself; such a
-run proves nothing.
+`reveal` fails when the run does not show, within the margin of the rule, that each program
+entered twice equals itself; such a run proves nothing.
