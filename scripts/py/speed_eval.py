@@ -80,11 +80,11 @@ def interval(logs: list[float]) -> dict[str, Any]:
     return {"ratio": math.exp(mean), "low": math.exp(mean - half), "high": math.exp(mean + half), "runners": n}
 
 
-def verdict(found: dict[str, Any]) -> str:
+def verdict(found: dict[str, Any], margin: float = MARGIN) -> str:
     """Apply rule 5."""
-    if found["low"] > 1 + MARGIN:
+    if found["low"] > 1 + margin:
         return "b slower"
-    return "a slower" if found["high"] < 1 / (1 + MARGIN) else "no difference shown"
+    return "a slower" if found["high"] < 1 / (1 + margin) else "no difference shown"
 
 
 def compare(runs: list[dict[str, Any]], a: str, b: str, medians: list[Any]) -> dict[str, Any]:

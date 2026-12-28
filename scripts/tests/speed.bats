@@ -15,7 +15,7 @@ PY() {
 }
 
 event() {
-    printf '{"inputs": {"core_version": "%s", "platforms": "%s", "runners": "%s"}}' "$1" "$2" "$3" \
+    printf '{"inputs": {"core_version": "%s", "platforms": "%s", "runners": "%s", "cases": "%s"}}' "$1" "$2" "$3" "${4:-}" \
         >"$BATS_TEST_TMPDIR/e.json"
 }
 
@@ -67,9 +67,10 @@ evaluate() {
 @test "plan refuses other versions, platforms and runner numbers" {
     job
     for args in "0.2.0 linux 8" "0.2.0.dev20261228091712 windows 8" "0.2.0.dev20261228091712 linux 4" \
-        "0.2.0.dev20261228091712 linux 13" "0.2.0.dev20261228091712 linux x"; do
-        read -r version platforms runners <<<"$args"
-        event "$version" "$platforms" "$runners"
+        "0.2.0.dev20261228091712 linux 21" "0.2.0.dev20261228091712 linux x" \
+        "0.2.0.dev20261228091712 linux 8 easy"; do
+        read -r version platforms runners cases <<<"$args"
+        event "$version" "$platforms" "$runners" "$cases"
         run "$ROOT/scripts/speed/speed.sh" plan
         [ "$status" -eq 1 ]
         [[ $output == *::error::* ]] || false
@@ -155,10 +156,11 @@ P
     [[ $output == *"0.1.3"*"no difference shown"*"CONTROL FAILED"* ]] || false
 }
 
-@test "from plan to the sealed result, without a letter or a time in the log" {
+# whole CASES: plan, five runners and the evaluation with stand-in programs.
+whole() {
     need_age
     job
-    event 0.2.0.dev20261228091712 linux 5
+    event 0.2.0.dev20261228091712 linux 5 "$1"
     age-keygen -o "$BATS_TEST_TMPDIR/id" 2>/dev/null
     age-keygen -y "$BATS_TEST_TMPDIR/id" >"$BATS_TEST_TMPDIR/pub"
     export SEAL_RECIPIENTS="$BATS_TEST_TMPDIR/pub"
@@ -185,7 +187,48 @@ P
     [ "${lines[0]#result: sha256 }" = "$(shasum -a 256 "$BATS_TEST_TMPDIR/result.json" | cut -d' ' -f1)" ]
     run PY speed_names reveal "$BATS_TEST_TMPDIR/result.json" "$BATS_TEST_TMPDIR/names.json"
     [ "$status" -eq 0 ]
+}
+
+@test "from plan to the sealed result, without a letter or a time in the log" {
+    whole standard
     # Another run cannot open the hand-over.
     GITHUB_RUN_ID=78 run "$ROOT/scripts/speed/speed.sh" evaluate
+    [ "$status" -eq 1 ]
+}
+
+@test "hard cases from plan to the sealed result, with who solved them" {
+    whole hard
+    [[ $output == *"core dev, tolerance 1e-8: 135 / 0 / 0 / 15"* ]] || false
+    [[ $output == *"lmfit: 0 / 135 / 0 / 15"* ]] || false
+    [[ $output == *"against 135, p "*" solves more"* || $output == *"135 against 0, p "*" solves more"* ]] || false
+    [[ $output == *"controls passed"* ]] || false
+}
+
+# hard FILE LETTER=PATTERN:NS...: a runner with one fit per character of PATTERN:
+# s solved, w a wrong minimum, l stopped at the limit.
+hard() {
+    python3 -I - "$@" <<'P'
+import json, sys
+out, *arms = sys.argv[1:]
+state = {"s": ("finished", 0.97), "w": ("finished", 1.01), "l": ("limit", None)}
+rows = []
+for arm in arms:
+    name, rest = arm.split("=")
+    pattern, ns = rest.split(":")
+    rows += [["f", i, name, *state[c], float(ns)] for i, c in enumerate(pattern)]
+json.dump({"format": "hard 1", "machine": {"system": "Linux"}, "rows": rows}, open(out, "w"))
+P
+}
+
+@test "the rule for hard cases: who solves more, and times only where both solved" {
+    for i in 1 2 3 4 5; do hard "$BATS_TEST_TMPDIR/m$i.json" A=ssss:100 B=sswl:300 C=sssw:104; done
+    PY speed_hard_eval "$BATS_TEST_TMPDIR/r.json" "$BATS_TEST_TMPDIR/r.txt" "$BATS_TEST_TMPDIR"/m*.json
+    run cat "$BATS_TEST_TMPDIR/r.txt"
+    [[ $output == *"A: 20 / 0 / 0 / 0"*"B: 10 / 5 / 5 / 0"* ]] || false
+    [[ $output == *"B / A"*"0 against 10, p 0.002, A solves more"*"on 10 common cases: 3.000 "*"B slower"* ]] || false
+    # Five cases are too few for a verdict, 4 % is within the margin.
+    [[ $output == *"C / A"*"0 against 5, p 0.062, no difference shown"*"1.040 "*"no difference shown"* ]] || false
+    rm "$BATS_TEST_TMPDIR/m5.json"
+    run PY speed_hard_eval "$BATS_TEST_TMPDIR/r.json" "$BATS_TEST_TMPDIR/r.txt" "$BATS_TEST_TMPDIR"/m*.json
     [ "$status" -eq 1 ]
 }
