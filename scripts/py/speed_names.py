@@ -1,14 +1,14 @@
 """Neutral names for the programs of a speed run: draw them, use them, reveal them.
 
 Usage:
-    python3 -I speed_names.py draw NAMES
+    python3 -I speed_names.py draw NAMES standard|hard
     python3 -I speed_names.py plan NAMES ENVS CASES_DIR SESSIONS BLOCKS SEED PLAN
     python3 -I speed_names.py reveal RESULT NAMES
 
-``draw`` gives every entry of PROGRAMS a letter from the system's random source and
+``draw`` gives every entry of PROGRAMS (for hard also HARD_ONLY) a letter from the system's random source and
 writes {"names": {letter: program}} to NAMES. ``plan`` writes the plan of
 speed_measure.py for the environments ENVS/old and ENVS/new, with letters only.
-``reveal`` prints the result of speed_eval.py with the programs' names, after a
+``reveal`` prints the result of speed_eval.py or speed_hard_eval.py with the programs' names, after a
 check of the controls: for a program entered twice, the whole interval of its ratio
 to itself must lie within the margin of the rule. A run too noisy for that fails too.
 
@@ -32,19 +32,23 @@ PROGRAMS = {
     "scipy least_squares lm": ("old", "scipy-lm"),
     "scipy least_squares trf": ("old", "scipy-trf"),
 }
+# Today's core stops at a stricter default tolerance than the others; on hard fits
+# this entry shows what that costs or gains.
+HARD_ONLY = {"core dev, tolerance 1e-8": ("new", "core-1e-8")}
 
 
-def draw() -> dict[str, Any]:
+def draw(cases: str) -> dict[str, Any]:
     """Return a new random assignment of letters to programs."""
-    programs = list(PROGRAMS)
+    programs = [*PROGRAMS, *(HARD_ONLY if cases == "hard" else ())]
     secrets.SystemRandom().shuffle(programs)
     return {"names": {chr(ord("A") + i): program for i, program in enumerate(programs)}}
 
 
 def plan(names: dict[str, str], envs: str, cases_dir: str, sessions: int, blocks: int, seed: str) -> dict[str, Any]:
     """Return the plan of one runner."""
+    known = PROGRAMS | HARD_ONLY
     arms = {
-        letter: {"python": f"{envs}/{PROGRAMS[name][0]}/bin/python", "kind": PROGRAMS[name][1]}
+        letter: {"python": f"{envs}/{known[name][0]}/bin/python", "kind": known[name][1]}
         for letter, name in names.items()
     }
     arms["reference"] = {"python": f"{envs}/old/bin/python", "kind": "reference"}
@@ -69,17 +73,19 @@ def failed_controls(result: dict[str, Any], names: dict[str, str]) -> list[str]:
 def main(argv: list[str]) -> int:
     """Run the command line; returns the exit code."""
     match argv:
-        case ["draw", out]:
-            pathlib.Path(out).write_text(json.dumps(draw()), encoding="utf-8")
+        case ["draw", out, "standard" | "hard" as cases]:
+            pathlib.Path(out).write_text(json.dumps(draw(cases)), encoding="utf-8")
         case ["plan", names, envs, cases, sessions, blocks, seed, out]:
             letters = json.loads(pathlib.Path(names).read_text(encoding="utf-8"))["names"]
             made = plan(letters, envs, cases, int(sessions), int(blocks), seed)
             pathlib.Path(out).write_text(json.dumps(made), encoding="utf-8")
         case ["reveal", result_file, names]:
             sys.path.insert(0, str(pathlib.Path(__file__).parent))
-            from speed_eval import table_text
+            import speed_eval
+            import speed_hard_eval
 
             result = json.loads(pathlib.Path(result_file).read_text(encoding="utf-8"))
+            table_text = (speed_hard_eval if result["format"] == "hard 1" else speed_eval).table_text
             letters = json.loads(pathlib.Path(names).read_text(encoding="utf-8"))["names"]
             print(table_text(result, letters))
             bad = failed_controls(result, letters)

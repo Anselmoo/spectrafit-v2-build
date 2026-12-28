@@ -7,6 +7,11 @@ name: Speed
 # the rule of the comparison is fixed in scripts/py/speed_eval.py. Steps are
 # scripts/speed/speed.sh; its header has the details.
 #
+# `cases: hard` compares on difficult fits instead: many overlapping peaks, noise,
+# poor start values, mixed shapes. Nothing is stored; each runner makes its own from
+# the run id, so more runners give more cases (scripts/py/speed_hard.py). There the
+# first question is who solves them (scripts/py/speed_hard_eval.py).
+#
 # Jobs:
 #   plan      checks the inputs and draws neutral letters for the programs
 #   measure   per runner: all programs in turns, times under letters
@@ -35,6 +40,12 @@ on:
         description: Development version of core in the registry, like 0.1.4.dev20261125183533
         required: true
         type: string
+      cases:
+        description: Core's benchmark cases, or hard ones made on the spot
+        required: true
+        default: standard
+        type: choice
+        options: [standard, hard]
       platforms:
         description: Runners to measure on
         required: true
@@ -42,7 +53,7 @@ on:
         type: choice
         options: [linux, macos, both]
       runners:
-        description: Runners per platform (5 to 12)
+        description: Runners per platform (5 to 20)
         required: true
         default: "8"
         type: string
@@ -100,7 +111,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.system == 'macos' && 'macos-latest' || 'ubuntu-latest' }}
-    timeout-minutes: 60
+    timeout-minutes: 180
     env:
       SYSTEM: ${{ matrix.system }}
       RUNNER: ${{ matrix.runner }}

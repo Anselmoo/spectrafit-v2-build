@@ -38,6 +38,25 @@ from typing import Any
 KINDS = ("core", "double", "lmfit", "scipy-lm", "scipy-trf", "reference")
 
 
+def load_adapter(kind: str) -> Any:
+    """Return the adapter of ``kind``; ``core-1e-8`` is core with its tolerance set to 1e-8."""
+    if kind in ("core", "double", "core-1e-8"):
+        from oracles.backends._spectrafit import SpectraFitBackend
+
+        if kind == "core-1e-8":
+            from oracles.backends._tolerance import COMMON_TOLERANCES
+
+            return SpectraFitBackend(tolerances=COMMON_TOLERANCES)
+        return SpectraFitBackend()
+    if kind == "lmfit":
+        from oracles.backends._lmfit import LmfitBackend
+
+        return LmfitBackend()
+    from oracles.backends._scipy_ls import ScipyLeastSquaresBackend
+
+    return ScipyLeastSquaresBackend("lm" if kind == "scipy-lm" else "trf")
+
+
 def reference_load() -> float:
     """Do a fixed mix of interpreter and numpy work, about as long as a small fit."""
     import numpy as np
@@ -64,18 +83,7 @@ class Program:
         from oracles.cases import build_catalog
 
         self.cases = {c.id: c for c in build_catalog() if c.solver_hint != "global"}
-        if kind in ("core", "double"):
-            from oracles.backends._spectrafit import SpectraFitBackend
-
-            self.backend = SpectraFitBackend()
-        elif kind == "lmfit":
-            from oracles.backends._lmfit import LmfitBackend
-
-            self.backend = LmfitBackend()
-        else:
-            from oracles.backends._scipy_ls import ScipyLeastSquaresBackend
-
-            self.backend = ScipyLeastSquaresBackend("lm" if kind == "scipy-lm" else "trf")
+        self.backend = load_adapter(kind)
 
     def _call(self, case: Any) -> Callable[[], Any]:
         run, model = self.backend.run, self.backend.build(case)

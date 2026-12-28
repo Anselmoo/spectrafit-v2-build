@@ -12,7 +12,7 @@ runner are encrypted to the owner's key (`keys/results.age.pub`).
 | `gates.yml` | named check gates, one runner each |
 | `mutation.yml` | a mutation run split into numbered parts, on demand |
 | `core-check.yml` | core's Rust and Python tests at one commit on Linux and macOS, on demand |
-| `speed.yml` | core's speed next to its last release, lmfit and SciPy, under neutral letters, on demand |
+| `speed.yml` | core's speed next to its last release, lmfit and SciPy, under neutral letters, on demand; `cases: hard` uses difficult fits made on the spot |
 | `checks.yml` | shellcheck and bats for `scripts/` |
 
 Inputs and required secrets are documented in each workflow's header.
@@ -22,7 +22,7 @@ re-enable it in the Actions tab if that happens.
 
 ## Reading a speed run
 
-The rule of the comparison is in `scripts/py/speed_eval.py` and is part of the commit that ran.
+The rule of the standard comparison is in `scripts/py/speed_eval.py` and is part of the commit that ran.
 Read the result before you open the names:
 
 ```bash
@@ -34,3 +34,8 @@ python3 -I scripts/py/speed_names.py reveal result.json names.json
 
 `reveal` fails when the run does not show, within the margin of the rule, that each program
 entered twice equals itself; such a run proves nothing.
+
+With `cases: hard` the result first counts, per family, who solved the fits: finished within the
+limit and not above the chi-square of the true parameters. Times are compared only where both did.
+The families and their numbers are in `scripts/py/speed_hard.py`, the rule is in
+`scripts/py/speed_hard_eval.py`.

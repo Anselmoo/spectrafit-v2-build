@@ -2,7 +2,9 @@
 set -euo pipefail
 # Steps of speed.yml: the speed of core's development wheel next to core 0.1.3,
 # lmfit and SciPy, measured in turns on the same runners and compared under
-# neutral letters.
+# neutral letters. With `cases: hard` the runners make difficult fits themselves
+# (scripts/py/speed_hard.py) and the comparison also counts who solves them
+# (scripts/py/speed_hard_eval.py).
 #
 # Usage: speed.sh plan|install|measure|evaluate|cleanup
 #
@@ -26,7 +28,7 @@ set -euo pipefail
 #
 # Environment: CORE_PYPI_URL, CORE_READ_TOKEN, CORE_READ_USER, GITHUB_RUN_ID;
 # SYSTEM and RUNNER in the measure job; GITHUB_EVENT_PATH for the inputs
-# core_version, platforms and runners. Exit codes: 0 success, 1 a failed check
+# core_version, cases, platforms and runners. Exit codes: 0 success, 1 a failed check
 # (::error:: line). Works with bash 3.2.
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -45,7 +47,8 @@ py="$here/../py"
 readonly CASES_REPO=https://github.com/Anselmoo/SpectraFit-Core
 readonly CASES_SHA=952c5c954eed2e0e36224ddf2f9859086d36fad7 # v0.1.3
 readonly SESSIONS=4 BLOCKS=5
-readonly MIN_RUNNERS=5 MAX_RUNNERS=12
+readonly MIN_RUNNERS=5 MAX_RUNNERS=20
+readonly HARD_PER_FAMILY=3
 
 read_speed_inputs() {
     CORE_VERSION=$(event_input core_version)
@@ -55,6 +58,11 @@ read_speed_inputs() {
     if ! is_uint "$RUNNERS" || ((${#RUNNERS} > 2 || RUNNERS < MIN_RUNNERS || RUNNERS > MAX_RUNNERS)); then
         die "runners must be an integer from $MIN_RUNNERS to $MAX_RUNNERS"
     fi
+    CASES=$(event_input cases)
+    case ${CASES:=standard} in
+        standard | hard) ;;
+        *) die "cases must be standard or hard" ;;
+    esac
     PLATFORMS=$(event_input platforms)
     case ${PLATFORMS:=linux} in
         linux | macos) SYSTEMS=("$PLATFORMS") ;;
@@ -83,7 +91,7 @@ step_plan() {
     read_speed_inputs
     recipient_check
     names="$(private_dir speed)/names.json"
-    python3 -I "$py/speed_names.py" draw "$names"
+    python3 -I "$py/speed_names.py" draw "$names" "$CASES"
     carry seal "$names" "$(public_dir)/names-carry.age"
     seal "$names" "$(public_dir)/names.age"
     for system in "${SYSTEMS[@]}"; do
@@ -93,7 +101,7 @@ step_plan() {
         done
     done
     set_output matrix "$matrix]"
-    say "core $CORE_VERSION; ${SYSTEMS[*]}, $RUNNERS runners each; names drawn and sealed"
+    say "core $CORE_VERSION; $CASES cases; ${SYSTEMS[*]}, $RUNNERS runners each; names drawn and sealed"
 }
 
 step_install() {
@@ -128,21 +136,27 @@ check_runner() {
 }
 
 step_measure() {
-    local dir
+    local dir measure=("$py/speed_measure.py") sessions=$SESSIONS
+    read_speed_inputs
     check_runner
+    if [[ $CASES == hard ]]; then
+        measure=("$py/speed_hard.py" measure)
+        sessions=$HARD_PER_FAMILY
+    fi
     dir=$(private_dir speed)
     carry open "$RUNNER_TEMP/names/names-carry.age" "$dir/names.json"
     python3 -I "$py/speed_names.py" plan "$dir/names.json" "$dir/env" "$dir/cases" \
-        "$SESSIONS" "$BLOCKS" "$GITHUB_RUN_ID-$SYSTEM-$RUNNER" "$dir/plan.json"
-    run_quiet "$dir/measure.log" python3 -I "$py/speed_measure.py" "$dir/plan.json" "$dir/measured.json" ||
+        "$sessions" "$BLOCKS" "$GITHUB_RUN_ID-$SYSTEM-$RUNNER" "$dir/plan.json"
+    run_quiet "$dir/measure.log" python3 -I "${measure[@]}" "$dir/plan.json" "$dir/measured.json" ||
         die "the measurement failed (log kept off the public log)"
     carry seal "$dir/measured.json" "$(public_dir)/measured-$SYSTEM-$RUNNER.age"
-    say "$SYSTEM $RUNNER: $SESSIONS sessions of $BLOCKS rounds measured"
+    say "$SYSTEM $RUNNER: $CASES cases measured"
 }
 
 step_evaluate() {
-    local dir in system k files=()
+    local dir in system k files=() rule=speed_eval.py
     read_speed_inputs
+    [[ $CASES == standard ]] || rule=speed_hard_eval.py
     dir=$(private_dir speed)
     mkdir "$dir/measured"
     for system in "${SYSTEMS[@]}"; do
@@ -158,7 +172,7 @@ step_evaluate() {
     done
     ((${#files[@]})) || die "no measurement arrived"
     mkdir "$dir/result"
-    run_quiet "$dir/evaluate.log" python3 -I "$py/speed_eval.py" "$dir/result/result.json" \
+    run_quiet "$dir/evaluate.log" python3 -I "$py/$rule" "$dir/result/result.json" \
         "$dir/result/result.txt" "${files[@]}" ||
         die "the evaluation failed: too few runners, or they measured different programs"
     say "result: sha256 $(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$dir/result/result.json")"
