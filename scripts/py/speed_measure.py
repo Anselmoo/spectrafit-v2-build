@@ -119,6 +119,8 @@ def measure(plan: dict[str, Any]) -> dict[str, Any]:
             for name in rng.sample(list(arms), len(arms)):
                 workers[name] = Worker(arms[name], plan["cases_dir"])
                 cases = workers[name].ask(op="prepare", skip=skipped[name])["cases"]
+                if not cases:
+                    raise RuntimeError("a program fitted no case")
                 if name not in chi2:
                     skipped[name] = [c for c, (_, ns) in cases.items() if ns > SLOW_NS]
                     chi2[name] = {c: value for c, (value, _) in cases.items()}

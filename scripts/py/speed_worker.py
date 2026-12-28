@@ -5,9 +5,10 @@ Usage: PYTHON speed_worker.py KIND CASES_DIR
 KIND is ``core`` (the spectrafit-core of this environment), ``double`` (the same,
 each timed unit fits twice: a control whose true ratio to ``core`` is 2), ``lmfit``,
 ``scipy-lm``, ``scipy-trf`` or ``reference`` (a fixed work load that fits nothing).
-CASES_DIR is the ``python`` folder of a spectrafit-core checkout; its ``oracles``
-package gives the cases and the adapters, so every program gets the same data,
-start values and bounds. Global searches are left out: they solve another problem
+CASES_DIR holds the ``oracles`` package of a spectrafit-core checkout and nothing
+else (a ``spectrafit_core`` folder beside it would hide the installed program). It
+gives the cases and the adapters, so every program gets the same data, start values
+and bounds. Global searches are left out: they solve another problem
 than a local fit and draw random numbers.
 
 The worker stays alive and answers one JSON line per request on standard input:
