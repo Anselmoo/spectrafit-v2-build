@@ -12,9 +12,25 @@ runner are encrypted to the owner's key (`keys/results.age.pub`).
 | `gates.yml` | named check gates, one runner each |
 | `mutation.yml` | a mutation run split into numbered parts, on demand |
 | `core-check.yml` | core's Rust and Python tests at one commit on Linux and macOS, on demand |
+| `speed.yml` | core's speed next to its last release, lmfit and SciPy, under neutral letters, on demand |
 | `checks.yml` | shellcheck and bats for `scripts/` |
 
 Inputs and required secrets are documented in each workflow's header.
 
 GitHub pauses scheduled workflows in a public repository after 60 days without activity;
 re-enable it in the Actions tab if that happens.
+
+## Reading a speed run
+
+The rule of the comparison is in `scripts/py/speed_eval.py` and is part of the commit that ran.
+Read the result before you open the names:
+
+```bash
+age -d -i <identity> result.age | tar -xz        # result.txt and result.json, letters only
+shasum -a 256 result.json                        # equals the line in the log of `evaluate`
+age -d -i <identity> -o names.json names.age
+python3 -I scripts/py/speed_names.py reveal result.json names.json
+```
+
+`reveal` fails when the run does not show, within the margin of the rule, that each program
+entered twice equals itself; such a run proves nothing.

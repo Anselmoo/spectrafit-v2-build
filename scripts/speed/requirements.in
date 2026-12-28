@@ -1,0 +1,8 @@
+# The public programs of speed.yml, at the versions that core 0.1.3's lock file names.
+# requirements.txt: uv pip compile --universal --generate-hashes --python-version 3.13 \
+#   --no-annotate --no-header -o requirements.txt requirements.in
+# core-0.1.3.txt: the same with --no-deps for spectrafit-core==0.1.3
+lmfit==1.3.4
+numpy==2.5.3
+pydantic==2.13.5
+scipy==1.18.0
