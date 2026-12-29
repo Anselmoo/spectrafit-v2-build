@@ -1,0 +1,98 @@
+name: Wheel on three systems
+
+# Runs the downstream project's own job `wheel` at one commit on Linux, macOS
+# and Windows. Steps are scripts/wheel/wheel.sh; its header has the details.
+# The public log has step numbers and exit codes only; the output is uploaded
+# sealed with age and kept 3 days. No package or source is uploaded or cached.
+# Input: a full commit SHA, read from the event file.
+# Secrets: INSIDER_REPO_URL, INSIDER_TOKEN (read_repository), fetch step only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full 40-character commit SHA of the downstream project
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wheel-systems-${{ github.run_id }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the input
+        id: plan
+        run: scripts/wheel/wheel.sh plan
+
+  wheel:
+    name: wheel ${{ matrix.system }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 30
+    env:
+      SHA: ${{ needs.plan.outputs.sha }}
+      SYSTEM: ${{ matrix.system }}
+    steps:
+      # Bash cannot run scripts with the CRLF line ends that Git on Windows writes.
+      - name: Keep the line ends of the scripts
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # The project under test gets the system's own line ends, as in its own job.
+      - name: Back to the system's line ends
+        if: runner.os == 'Windows'
+        run: git config --global --unset core.autocrlf
+      - name: Install age
+        run: scripts/ci/install-age.sh
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Fetch the project and read its job
+        id: fetch
+        env:
+          SOURCE_URL: ${{ secrets.INSIDER_REPO_URL }}
+          SOURCE_TOKEN: ${{ secrets.INSIDER_TOKEN }}
+        run: scripts/wheel/wheel.sh fetch
+      - name: Run the job (exit codes only)
+        run: scripts/wheel/wheel.sh job
+      - name: Help pages (exit code only)
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        run: scripts/wheel/wheel.sh help
+      - name: Seal the log
+        if: always()
+        run: scripts/wheel/wheel.sh seal
+      - name: Upload the sealed log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: log-wheel-${{ matrix.system }}.age
+          path: ${{ runner.temp }}/public/log-wheel-${{ matrix.system }}.age
+          if-no-files-found: error
+          retention-days: 3
