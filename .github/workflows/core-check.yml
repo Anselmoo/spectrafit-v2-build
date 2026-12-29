@@ -1,50 +1,9 @@
 name: Core check
 
-# Runs core's Rust and Python test suites at one commit on GitHub-hosted
-# runners, Linux x86_64 (ubuntu-latest) and macOS arm64 (macos-latest), with
-# nothing published that relates to the private source beyond the commit SHA
-# and integer counts. An optional, on-demand check of core at one commit.
-# Steps are scripts/core-check/core-check.sh; its header has the details.
-#
-# Jobs:
-#   plan     checks the inputs and that keys/results.age.pub is a recipient,
-#            and builds the platform matrix and the suite flags
-#   check    per platform: fetch core at core_sha (HEAD must equal it),
-#            install the Rust toolchain named in the checkout's toolchain
-#            file (stable when there is none), then
-#              rust    cargo test --workspace --no-run, then cargo-nextest
-#                      0.9.152 (scripts/ci/install-nextest.sh) over the
-#                      workspace without fail-fast, JUnit per test, only
-#                      the tests named exactly in rust_filter when given; no
-#                      doctests
-#              python  uv sync --all-extras --all-groups --frozen,
-#                      maturin develop --release and pytest -n auto --no-cov
-#            and upload
-#              counts-<platform>  counts-<platform>-<suite>.txt: tests,
-#                                 passed, failures, errors, skipped, exit,
-#                                 stage (integers and a stage word, no ids)
-#              sealed-<platform>  junit-<platform>-<suite>.age and
-#                                 log-<platform>-<suite>.age, sealed with age
-#            both kept 3 days; the job fails when a suite ran no test, has a
-#            failure or error, or exited non-zero
-#   summary  one line per platform and suite and a counts table in the step
-#            summary; fails on a missing or malformed counts file, a missing
-#            sealed file or any unclean suite
-#
-# The run page shows dispatch inputs, so they are restricted to neutral forms:
-# core_sha is a full commit SHA (no branch names), platforms and suite are
-# fixed words, rust_filter is empty or Rust test names of letters, digits,
-# "_" and ":" separated by spaces. The scripts read them from the event file,
-# so no input appears in a step header, and never print the filter names.
-# Compiler output, test names, messages and tracebacks exist only on the
-# runner and inside the sealed files; open one with
-# `age -d -i <identity> junit-<platform>-<suite>.age` (see README.md). There
-# are no caches (setup-uv runs with enable-cache: false) and no self-hosted
-# runners.
-#
-# Secrets: CORE_REPO_URL, CORE_READ_TOKEN (read_repository,
-# read_package_registry; user spectrafit-v2-build-core-read), as in
-# dev-wheel.yml. The registry write token CORE_TOKEN is never used here.
+# Branch version: runs four jobs of core's own ci.yml at one commit, as they stand there, on
+# Linux and Windows. scripts/py/job_steps.py runs the steps; the public log has step numbers,
+# exit codes, times and counts, the output is sealed to keys/results.age.pub (kept 3 days).
+# Secrets: CORE_REPO_URL, CORE_READ_TOKEN, only in the step that fetches. No caches.
 
 on:
   workflow_dispatch:
@@ -52,23 +11,6 @@ on:
       core_sha:
         description: Full 40-character core commit SHA
         required: true
-        type: string
-      platforms:
-        description: Runners to test on
-        required: true
-        default: both
-        type: choice
-        options: [both, linux, macos]
-      suite:
-        description: Test suites to run
-        required: true
-        default: both
-        type: choice
-        options: [both, rust, python]
-      rust_filter:
-        description: Empty, or exact Rust test names (letters, digits, _ and :) separated by spaces
-        required: false
-        default: ""
         type: string
 
 permissions:
@@ -79,126 +21,86 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  plan:
-    name: plan
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      sha: ${{ steps.plan.outputs.sha }}
-      matrix: ${{ steps.plan.outputs.matrix }}
-      rust: ${{ steps.plan.outputs.rust }}
-      python: ${{ steps.plan.outputs.python }}
-    steps:
-      - name: Check out the scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Check the inputs and plan the platforms
-        id: plan
-        run: scripts/core-check/core-check.sh plan
-
   check:
-    name: check ${{ matrix.platform }}
-    needs: plan
+    name: ${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    runs-on: ${{ matrix.platform == 'macos' && 'macos-latest' || 'ubuntu-latest' }}
+        include:
+          - {label: lint, job: lint, os: ubuntu-latest, python: "3.13", components: clippy}
+          - {label: ode, job: ode-crate, os: ubuntu-latest, python: "3.13", components: clippy}
+          - {label: windows-3.13, job: test-matrix, os: windows-latest, python: "3.13", components: ""}
+          - {label: windows-3.14, job: test-matrix, os: windows-latest, python: "3.14", components: ""}
+          - {label: coverage, job: build-and-test, os: ubuntu-latest, python: "3.13", components: llvm-tools-preview}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
     env:
-      SHA: ${{ needs.plan.outputs.sha }}
-      PLATFORM: ${{ matrix.platform }}
-      CORE_REPO_URL: ${{ secrets.CORE_REPO_URL }}
-      CORE_READ_TOKEN: ${{ secrets.CORE_READ_TOKEN }}
-      CORE_READ_USER: spectrafit-v2-build-core-read
+      UV_PYTHON: ${{ matrix.python }}
     steps:
       - name: Check out the scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Check inputs and secrets
-        run: scripts/core-check/core-check.sh check
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7
+        with:
+          python-version: ${{ matrix.python }}
 
       - name: Set up uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7  # v10
         with:
           enable-cache: false
 
+      - name: Install the Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: ${{ matrix.components }}
+
+      - name: Install cargo-llvm-cov
+        if: matrix.label == 'coverage'
+        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853  # v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+
       - name: Install age
+        if: runner.os != 'Windows'
         run: scripts/ci/install-age.sh
 
-      - name: Install cargo-nextest
-        if: needs.plan.outputs.rust == '1'
-        run: scripts/ci/install-nextest.sh
+      - name: Install age (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          curl --fail --silent --show-error --location -o "$RUNNER_TEMP/age.zip" \
+            https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-windows-amd64.zip
+          echo "127128b0b996b289f83515cf623665c720260cbfbb3546fbf5954e5f50b7b45f *$RUNNER_TEMP/age.zip" | sha256sum -c --quiet
+          unzip -q "$RUNNER_TEMP/age.zip" -d "$RUNNER_TEMP/age-install"
+          cygpath -w "$RUNNER_TEMP/age-install/age" >> "$GITHUB_PATH"
 
-      - name: Fetch core at the SHA
-        run: scripts/core-check/core-check.sh fetch
+      - name: Fetch core at the commit
+        env:
+          CORE_SHA: ${{ inputs.core_sha }}
+          CORE_REPO_URL: ${{ secrets.CORE_REPO_URL }}
+          CORE_READ_TOKEN: ${{ secrets.CORE_READ_TOKEN }}
+          CORE_READ_USER: spectrafit-v2-build-core-read
+        run: python scripts/py/job_steps.py fetch
 
-      - name: Install the Rust toolchain (output kept off the log)
-        if: needs.plan.outputs.rust == '1'
-        run: scripts/core-check/core-check.sh toolchain
+      - name: Run the steps of the job
+        run: >-
+          uv run --no-project --with pyyaml==6.0.3 python scripts/py/job_steps.py run
+          ${{ matrix.job }} ${{ matrix.label }} scope=fast python-version=${{ matrix.python }}
 
-      - name: Rust tests (counts only)
-        if: needs.plan.outputs.rust == '1'
-        run: scripts/core-check/core-check.sh rust
+      - name: Seal the log
+        if: ${{ !cancelled() }}
+        run: python scripts/py/job_steps.py seal ${{ matrix.label }}
 
-      - name: Python tests (counts only)
-        if: needs.plan.outputs.python == '1'
-        run: scripts/core-check/core-check.sh python
-
-      - name: Seal the JUnit reports and logs
-        if: always()
-        run: scripts/core-check/core-check.sh seal
-
-      - name: Upload counts
-        if: always()
+      - name: Upload the sealed log
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: counts-${{ matrix.platform }}
-          path: ${{ runner.temp }}/public/counts-${{ matrix.platform }}-*.txt
+          name: log-${{ matrix.label }}
+          path: ${{ runner.temp }}/public/log-${{ matrix.label }}.age
           if-no-files-found: error
           retention-days: 3
-
-      - name: Upload the sealed files
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: sealed-${{ matrix.platform }}
-          path: ${{ runner.temp }}/public/*-${{ matrix.platform }}-*.age
-          if-no-files-found: error
-          retention-days: 3
-
-      - name: Verdict
-        run: scripts/core-check/core-check.sh verdict
-
-  summary:
-    name: summary
-    needs: [plan, check]
-    if: always() && needs.plan.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Check out the scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download counts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          pattern: counts-*
-          path: ${{ runner.temp }}/core-check
-          merge-multiple: true
-
-      - name: Download the sealed files
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          pattern: sealed-*
-          path: ${{ runner.temp }}/core-check
-          merge-multiple: true
-
-      - name: Check all platforms and suites
-        run: scripts/core-check/core-check.sh summary "$RUNNER_TEMP/core-check"
