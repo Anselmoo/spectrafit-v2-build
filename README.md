@@ -12,6 +12,7 @@ runner are encrypted to the owner's key (`keys/results.age.pub`).
 | `gates.yml` | named check gates, one runner each |
 | `mutation.yml` | a mutation run split into numbered parts, on demand |
 | `core-check.yml` | core's Rust and Python tests at one commit on Linux and macOS, on demand |
+| `wheel-systems.yml` | the downstream project's wheel job at one commit on Linux, macOS and Windows, on demand |
 | `speed.yml` | core's speed next to its last release, lmfit and SciPy, under neutral letters, on demand; `cases: hard` uses difficult fits made on the spot |
 | `checks.yml` | shellcheck and bats for `scripts/` |
 
