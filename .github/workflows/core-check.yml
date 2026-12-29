@@ -76,7 +76,7 @@ jobs:
           curl --fail --silent --show-error --location -o "$RUNNER_TEMP/age.zip" \
             https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-windows-amd64.zip
           echo "127128b0b996b289f83515cf623665c720260cbfbb3546fbf5954e5f50b7b45f *$RUNNER_TEMP/age.zip" | sha256sum -c --quiet
-          unzip -q "$RUNNER_TEMP/age.zip" -d "$RUNNER_TEMP/age-install"
+          python -m zipfile -e "$RUNNER_TEMP/age.zip" "$RUNNER_TEMP/age-install"
           cygpath -w "$RUNNER_TEMP/age-install/age" >> "$GITHUB_PATH"
 
       - name: Fetch core at the commit
