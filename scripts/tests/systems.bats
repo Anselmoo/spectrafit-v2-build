@@ -59,9 +59,14 @@ pass=parallel
 [[ "$*" != *' and xdist_group '* ]] || pass=groups
 echo "private_marker $pass"
 echo private_marker >>"$GITHUB_STEP_SUMMARY"
-for arg; do
-    case $arg in --junitxml=*) xml=${arg#*=} ;; esac
-done
+# run -q python -P watched_pytest.py LIMIT RECORD UNENDED JUNIT_XML ...
+xml=$9
+: >"$8"
+if [[ ${TESTS_HANG:-} == "$pass" ]]; then
+    echo private_marker >"$8"
+    echo '<testsuites><testsuite><testcase name="private_marker"><error/></testcase></testsuite></testsuites>' >"$xml"
+    exit 124
+fi
 [[ ${TESTS_CRASH:-} != "$pass" ]] || exit 3
 if [[ ${TESTS_LOSE:-} == "$pass" || ($pass == groups && -z ${TESTS_GROUP:-}) ]]; then
     echo '<testsuites><testsuite/></testsuites>' >"$xml"
@@ -164,6 +169,14 @@ fetch_from() {
     [[ $output == *"project: fetched, packages from PyPI only" ]] || false
 }
 
+@test "fetch: the line ends of the commit are kept where git is set to change them" {
+    export GIT_CONFIG_GLOBAL="$BATS_TEST_TMPDIR/gitconfig"
+    git config --global core.autocrlf true
+    fetch_from files.pythonhosted.org
+    [ "$status" -eq 0 ]
+    [ "$(tr -cd '\r' <"$BATS_TEST_TMPDIR/runner-files.pythonhosted.org/private/src/uv.lock" | wc -c)" -eq 0 ]
+}
+
 @test "fetch: a lock file with another package server is refused without its name" {
     fetch_from other-server.example
     [ "$status" -eq 1 ]
@@ -178,16 +191,43 @@ fetch_from() {
     [ "$status" -eq 0 ]
     [ "$output" = "windows-latest part 3: green, uncollected 0, collected 2, tests 2, failures 0, errors 0, skipped 0, pytest_exit 0" ]
     grep -q -- '-m tools.suite_parts 8 3$' "$UV_LOG"
-    grep -q -- '-n auto --dist load -m not fuzz and not replay and not nightly and not serial and not xdist_group .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
-    grep -q -- '-n auto --dist loadgroup --max-worker-restart=0 -m not fuzz and not replay and not nightly and not serial and xdist_group .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
-    grep -q -- '-m not fuzz and not replay and not nightly and serial .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
+    grep -q -- '-n auto --dist load -m not fuzz and not replay and not nightly and not serial and not xdist_group .*tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
+    grep -q -- '-n auto --dist loadgroup --max-worker-restart=0 -m not fuzz and not replay and not nightly and not serial and xdist_group .*tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
+    grep -q -- '-m not fuzz and not replay and not nightly and serial .*tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
     [ ! -s "$GITHUB_STEP_SUMMARY" ]
 }
 
 @test "run: every pass names its tests and ends one that takes too long" {
     part
-    [ "$(grep -c -e '--junitxml=' "$UV_LOG")" -eq 3 ]
-    [ "$(grep -c -e ' -v -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true .*--junitxml=' "$UV_LOG")" -eq 3 ]
+    [ "$(grep -c -e watched_pytest "$UV_LOG")" -eq 3 ]
+    [ "$(grep -c -e ' -v -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true ' "$UV_LOG")" -eq 3 ]
+}
+
+@test "run: the limits of the three passes leave time in the job" {
+    local job passes
+    part
+    passes=$(sed -n 's/.*watched_pytest\.py \([0-9]*\) .*/\1/p' "$UV_LOG" | tr '\n' ' ')
+    [ "$passes" = "2700 960 960 " ]
+    job=$(sed -n 's/^    timeout-minutes: //p' "$ROOT/.github/workflows/tests-systems.yml" | sort -n | tail -n 1)
+    ((2700 + 960 + 960 + 600 <= job * 60))
+}
+
+@test "run: a pass ended by its limit is red, the next ones run, and the names stay private" {
+    local pass
+    export TESTS_GROUP=1
+    for pass in parallel groups serial; do
+        : >"$UV_LOG"
+        export TESTS_HANG=$pass
+        systems run
+        [ "$status" -eq 0 ]
+        [[ $output == *"the $pass pass was ended after its limit of "*"1 tests started and never ended (named only in the sealed file)"* ]] || false
+        [[ $output != *private_marker* ]] || false
+        [ "$(grep -c watched_pytest "$UV_LOG")" -eq 3 ]
+        grep -qx errors=1 "$COUNTS"
+        grep -qx pytest_exit=124 "$COUNTS"
+        systems verdict
+        [ "$status" -eq 1 ]
+    done
 }
 
 @test "run: the tests of a group are counted with the others" {
@@ -236,7 +276,7 @@ fetch_from() {
     export DEAL='tests/test_private_marker.py\ntests/test_b.py'
     part
     [ "$status" -eq 0 ]
-    grep -q -- 'and serial .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
+    grep -q -- 'and serial .*tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
 }
 
 @test "run: the counts file holds seven integers and nothing else" {
@@ -270,8 +310,8 @@ fetch_from() {
         [ "$status" -eq 1 ]
         [[ ${lines[0]} == "windows-latest part 3: RED, uncollected 1, collected 1, tests 1, failures 0, errors 0, skipped 0, pytest_exit 0" ]] || false
         [ "$(cat "$RUNNER_TEMP/private/log/uncollected.txt")" = tests/test_private_marker.py ]
-        [ "$(grep -c -- '--junitxml=.* tests/test_b.py$' "$UV_LOG")" -eq 3 ]
-        ! grep -e '--junitxml=' "$UV_LOG" | grep private_marker || false
+        [ "$(grep -c -- 'watched_pytest.* tests/test_b.py$' "$UV_LOG")" -eq 3 ]
+        ! grep -e watched_pytest "$UV_LOG" | grep private_marker || false
     done
 }
 
@@ -293,7 +333,7 @@ fetch_from() {
     part
     [ "$status" -eq 1 ]
     [[ ${lines[0]} == "windows-latest part 3: RED, uncollected 2, collected 0, tests 0,"*" pytest_exit 2" ]] || false
-    ! grep -e '--junitxml=' "$UV_LOG" || false
+    ! grep -e watched_pytest "$UV_LOG" || false
 }
 
 @test "seal: one sealed file, also when nothing ran, and nothing else is public" {

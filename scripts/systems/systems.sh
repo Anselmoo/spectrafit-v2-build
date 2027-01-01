@@ -13,7 +13,10 @@ set -euo pipefail
 #            `matrix` (the same as JSON for the test job)
 #   fetch    fetch the project at SHA into $RUNNER_TEMP/private/src; refuse a
 #            lock file that names a server other than PyPI, so that no registry
-#            credential is needed here
+#            credential is needed here. The files keep the line ends of the
+#            commit (core.autocrlf=false) on Windows too. A user's own clone
+#            there may get CRLF instead: what goes wrong only then is NOT
+#            covered by this run
 #   install  uv sync --locked, then npm ci --ignore-scripts
 #   run      the project deals its test files to the parts itself
 #            (python -m tools.suite_parts). Check that the parts together hold
@@ -22,14 +25,20 @@ set -euo pipefail
 #            mark serial or xdist_group on all processors, those of an
 #            xdist_group with each group on one worker, and the serial ones in
 #            one process. A red pass does not stop the next. The logs name each
-#            test as it starts and ends. A test that takes longer than
-#            TEST_LIMIT seconds is ended with its worker; its stack is in the
-#            log and it counts as an error. The first pass then goes on with a
-#            new worker; the other two end there, as pytest-xdist 3.8 can wait
-#            for ever when it replaces a worker under loadgroup, and the serial
-#            one has no worker and leaves no report. A file that cannot be
-#            collected is left out of the passes, counted in `uncollected` and
-#            named in log/uncollected.txt; its error is in log/collect.log.
+#            test as it starts and ends. Two limits apply. A test that takes
+#            longer than TEST_LIMIT seconds is ended with its worker, its stack
+#            in the log; the first pass should then go on with a new worker.
+#            But a pass can also stand still from there on (seen on Windows,
+#            and with pytest-xdist 3.8 under loadgroup, so the other two do not
+#            replace a worker). So each pass as a whole is killed after its own
+#            limit (LIMIT_*, together below the limit of the job), which leaves
+#            the time for the next passes and for `seal`. A pass without a
+#            report of its own, killed or not, gets one from the results so
+#            far, in which a test that started and did not end is an error
+#            (py/watched_pytest.py); log/unended-<pass>.txt names these tests.
+#            A file that cannot be collected is left out of the passes, counted
+#            in `uncollected` and named in log/uncollected.txt; its error is in
+#            log/collect.log.
 #            Writes public/counts-<SYSTEM>-<PART>.txt: uncollected (files),
 #            collected, tests, failures, errors, skipped, pytest_exit
 #            (integers only)
@@ -76,6 +85,11 @@ readonly SYSTEMS='windows-latest macos-latest'
 readonly PARTS=8
 # The slowest test seen on these runners took 505 s.
 readonly TEST_LIMIT=900
+# Seconds for each pass. The slowest passes seen took 23 min (parallel) and 3 min (serial); the
+# job ends after 90 min, and fetching, installing and sealing need about 5.
+readonly LIMIT_PARALLEL=2700
+readonly LIMIT_GROUPS=960
+readonly LIMIT_SERIAL=960
 readonly MARKS='not fuzz and not replay and not nightly'
 readonly KEYS='uncollected collected tests failures errors skipped pytest_exit'
 
@@ -183,6 +197,8 @@ step_fetch() {
     cred=$(basic_auth "$SOURCE_USER" "$SOURCE_TOKEN")
     mask "$cred"
     src=$(private_dir src)
+    git init -q "$src"
+    git -C "$src" config core.autocrlf false
     fetch_at_sha "$src" "$SOURCE_URL" "$cred" "$SHA"
     [[ -f $src/uv.lock ]] || die "the project has no lock file"
     servers=$(grep -oE '[a-z+]+://[^/" ]+' "$src/uv.lock" | sort -u |
@@ -201,20 +217,25 @@ step_install() {
     say "project: installed"
 }
 
-# run_pass NAME MARKS ARG...: one pass over the files of this part; sets RC to
-# pytest's exit code, 0 when the pass selected no test.
+# run_pass NAME LIMIT MARKS ARG...: one pass over the files of this part, of at most LIMIT seconds;
+# sets RC to pytest's exit code, 0 when the pass selected no test and 124 when the limit ended it.
 run_pass() {
-    local name=$1 marks=$2
-    shift 2
+    local name=$1 limit=$2 marks=$3 unended
+    shift 3
     RC=0
-    in_project "$logs/pytest-$name.log" uv run -q pytest -p no:cacheprovider -v \
+    in_project "$logs/pytest-$name.log" uv run -q python -P "$py/watched_pytest.py" "$limit" \
+        "$logs/record-$name.txt" "$logs/unended-$name.txt" "$logs/junit-$name.xml" -p no:cacheprovider -v \
         -o "faulthandler_timeout=$TEST_LIMIT" -o faulthandler_exit_on_timeout=true "$@" \
-        -m "$marks" "--junitxml=$logs/junit-$name.xml" "${files[@]}" || RC=$?
+        -m "$marks" "${files[@]}" || RC=$?
     if [[ $RC == 5 ]] && helper "$py/junit_counts.py" "$logs/junit-$name.xml" >"$logs/counts-$name.txt" &&
         [[ $(value_of tests "$logs/counts-$name.txt") == 0 ]]; then
         RC=0
     fi
     say "$SYSTEM part $PART: the $name pass exited $RC"
+    [[ $RC != 124 ]] || say "$SYSTEM part $PART: the $name pass was ended after its limit of $limit s"
+    unended=$(grep -c '' "$logs/unended-$name.txt" 2>/dev/null || true)
+    [[ ${unended:-0} == 0 ]] ||
+        say "$SYSTEM part $PART: $unended tests started and never ended (named only in the sealed file)"
 }
 
 # sort_out: read the errors pytest lists at the end of log/collect.log and split the files of this
@@ -270,11 +291,11 @@ step_run() {
         die "the collected tests could not be counted"
     collected=$(value_of collected "$logs/counts-collected.txt")
     is_uint "$collected" || die "the collected tests could not be counted"
-    run_pass parallel "$MARKS and not serial and not xdist_group" -n auto --dist load
+    run_pass parallel "$LIMIT_PARALLEL" "$MARKS and not serial and not xdist_group" -n auto --dist load
     exit_code=$RC
-    run_pass groups "$MARKS and not serial and xdist_group" -n auto --dist loadgroup --max-worker-restart=0
+    run_pass groups "$LIMIT_GROUPS" "$MARKS and not serial and xdist_group" -n auto --dist loadgroup --max-worker-restart=0
     [[ $exit_code != 0 ]] || exit_code=$RC
-    run_pass serial "$MARKS and serial"
+    run_pass serial "$LIMIT_SERIAL" "$MARKS and serial"
     [[ $exit_code != 0 ]] || exit_code=$RC
     {
         helper "$py/junit_merge.py" "$logs/junit.xml" "$logs/junit-parallel.xml" "$logs/junit-groups.xml" \

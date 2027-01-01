@@ -73,8 +73,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      # The project under test gets the system's own line ends, as for its users.
-      - name: Back to the system's line ends
+      # The system's own setting is back for the tests; `fetch` keeps the project's line ends.
+      - name: Back to the system's setting
         if: runner.os == 'Windows'
         run: git config --global --unset core.autocrlf
       - name: Install age
