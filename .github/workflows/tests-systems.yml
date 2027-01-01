@@ -1,0 +1,134 @@
+name: Tests on two systems
+
+# Runs the downstream project's whole test suite at one commit on Windows and
+# macOS, in eight parts each. Steps are scripts/systems/systems.sh; its header
+# has the details. A red test makes its part and the run red.
+# The public log has counts and exit codes only; the output and the JUnit
+# reports are uploaded sealed with age and kept 3 days. No package or source is
+# uploaded or cached.
+# Input: a full commit SHA, read from the event file.
+# Secrets: INSIDER_REPO_URL, INSIDER_TOKEN (read_repository), fetch step only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full 40-character commit SHA of the downstream project
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-systems-${{ github.run_id }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the input
+        id: plan
+        run: scripts/systems/systems.sh plan
+
+  test:
+    name: ${{ matrix.system }} part ${{ matrix.part }} of 8
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows-latest, macos-latest]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 90
+    env:
+      SHA: ${{ needs.plan.outputs.sha }}
+      SYSTEM: ${{ matrix.system }}
+      PART: ${{ matrix.part }}
+    steps:
+      # Bash cannot run scripts with the CRLF line ends that Git on Windows writes.
+      - name: Keep the line ends of the scripts
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # The project under test gets the system's own line ends, as for its users.
+      - name: Back to the system's line ends
+        if: runner.os == 'Windows'
+        run: git config --global --unset core.autocrlf
+      - name: Install age
+        run: scripts/ci/install-age.sh
+      - name: Install Node.js
+        run: scripts/ci/install-node.sh
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Fetch the project
+        env:
+          SOURCE_URL: ${{ secrets.INSIDER_REPO_URL }}
+          SOURCE_TOKEN: ${{ secrets.INSIDER_TOKEN }}
+        run: scripts/systems/systems.sh fetch
+      - name: Install the project
+        run: scripts/systems/systems.sh install
+      - name: Run this part (counts only)
+        run: scripts/systems/systems.sh run
+      - name: Seal the output
+        id: seal
+        if: always()
+        run: scripts/systems/systems.sh seal
+      - name: Upload the sealed output
+        if: always() && steps.seal.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: result-${{ matrix.system }}-${{ matrix.part }}.age
+          path: ${{ runner.temp }}/public/result-${{ matrix.system }}-${{ matrix.part }}.age
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload the counts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: counts-${{ matrix.system }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/public/counts-${{ matrix.system }}-${{ matrix.part }}.txt
+          if-no-files-found: error
+          retention-days: 3
+      - name: Verdict
+        run: scripts/systems/systems.sh verdict
+
+  summary:
+    name: summary
+    needs: [plan, test]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the counts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: counts-*
+          path: ${{ runner.temp }}/counts
+          merge-multiple: true
+      - name: Check all parts
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+        run: scripts/systems/systems.sh summary "$RUNNER_TEMP/counts"
