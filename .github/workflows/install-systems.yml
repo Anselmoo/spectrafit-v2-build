@@ -1,0 +1,57 @@
+name: Installation on three systems
+
+# Installs one published version of the downstream project from TestPyPI with
+# pip, for three Pythons on Linux, macOS and Windows, and starts its program.
+# Steps are scripts/install/install.sh; its header has the details. Only public
+# packages are used: no secret, no source, and nothing is uploaded or cached.
+# Input: a version that TestPyPI holds, read from the event file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version on TestPyPI, such as 2.0.0a1.dev20270101152811
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-systems-${{ github.run_id }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  install:
+    name: install ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 30
+    env:
+      SYSTEM: ${{ matrix.system }}
+    steps:
+      # Bash cannot run scripts with the CRLF line ends that Git on Windows writes.
+      - name: Keep the line ends of the scripts
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Newest pip, for comparison (a failed installation is only told)
+        run: scripts/install/install.sh newest
+      - name: Pinned pip
+        if: ${{ !cancelled() }}
+        run: scripts/install/install.sh pinned
