@@ -14,6 +14,7 @@ runner are encrypted to the owner's key (`keys/results.age.pub`).
 | `core-check.yml` | core's Rust and Python tests at one commit on Linux and macOS, on demand |
 | `wheel-systems.yml` | the downstream project's wheel job at one commit on Linux, macOS and Windows, on demand |
 | `tests-systems.yml` | the downstream project's test suite at one commit on Windows and macOS, on demand |
+| `install-systems.yml` | one published version of the downstream project installed with pip on Linux, macOS and Windows, on demand |
 | `speed.yml` | core's speed next to its last release, lmfit and SciPy, under neutral letters, on demand; `cases: hard` uses difficult fits made on the spot |
 | `checks.yml` | shellcheck and bats for `scripts/` |
 
