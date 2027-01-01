@@ -1,0 +1,270 @@
+#!/usr/bin/env bats
+# The test suite on two systems: scripts/systems/systems.sh with a small
+# project made on the spot and a stub `uv`. All names and outputs are
+# synthetic; their private markers must stay off the public output.
+
+load helpers
+
+SHA_A=0123456789abcdef0123456789abcdef01234567
+
+setup() {
+    export RUNNER_TEMP="$BATS_TEST_TMPDIR/runner"
+    export GITHUB_OUTPUT="$BATS_TEST_TMPDIR/output"
+    export GITHUB_EVENT_PATH="$BATS_TEST_TMPDIR/e.json"
+    export SHA=$SHA_A SYSTEM=windows-latest PART=3
+    export UV_LOG="$BATS_TEST_TMPDIR/uv.log"
+    SRC="$RUNNER_TEMP/private/src"
+    COUNTS="$RUNNER_TEMP/public/counts-windows-latest-3.txt"
+    mkdir -p "$SRC/tests/sub" "$BATS_TEST_TMPDIR/bin"
+    : >"$GITHUB_OUTPUT"
+    # One file in each part, two in part 3, and one that is no test file.
+    for n in 1 2 private_marker b 4 5 6 7; do
+        : >"$SRC/tests/test_$n.py"
+    done
+    : >"$SRC/tests/sub/test_8.py"
+    : >"$SRC/tests/helper.py"
+    git init -q "$SRC"
+    git -C "$SRC" add tests
+    # Two tests, one of them serial. CR line ends, as Python writes them on
+    # Windows. TESTS_RED names the pass that fails, TESTS_LOSE one that runs
+    # nothing, TESTS_CRASH one that ends without a report.
+    cat >"$BATS_TEST_TMPDIR/bin/uv" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$UV_LOG"
+case "$*" in
+    *'python -I '*)
+        # What a package prints at the start of Python.
+        echo private_marker
+        echo private_marker >&2
+        while [[ $1 != -I ]]; do shift; done; exec python3 "$@" ;;
+    *tools.suite_parts*)
+        case "$*" in
+            *' 3') printf "${DEAL:-tests/test_private_marker.py\\r\\ntests/test_b.py\\r\\n}" ;;
+            *' 8') printf 'tests/sub/test_8.py\r\n' ;;
+            *) printf 'tests/test_%s.py\r\n' "${*: -1}" ;;
+        esac
+        exit "${DEAL_EXIT:-0}" ;;
+    *--collect-only*)
+        printf 'tests/test_private_marker.py::a\r\ntests/test_b.py::b\r\n\r\n2 tests collected in 0.1s\r\n'
+        exit "${COLLECT_EXIT:-0}" ;;
+esac
+pass=parallel
+[[ "$*" != *' and serial '* ]] || pass=serial
+echo "private_marker $pass"
+echo private_marker >>"$GITHUB_STEP_SUMMARY"
+for arg; do
+    case $arg in --junitxml=*) xml=${arg#*=} ;; esac
+done
+[[ ${TESTS_CRASH:-} != "$pass" ]] || exit 3
+if [[ ${TESTS_LOSE:-} == "$pass" ]]; then
+    echo '<testsuites><testsuite/></testsuites>' >"$xml"
+    exit 5
+fi
+if [[ ${TESTS_RED:-} == "$pass" ]]; then
+    echo '<testsuites><testsuite><testcase name="private_marker"><failure/></testcase></testsuite></testsuites>' >"$xml"
+    exit 1
+fi
+echo '<testsuites><testsuite><testcase name="private_marker"/></testsuite></testsuites>' >"$xml"
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/bin/uv"
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+systems() {
+    run "$ROOT/scripts/systems/systems.sh" "$@"
+}
+
+# Runs the part and then its verdict; the names of tests must stay private.
+part() {
+    systems run
+    [ "$status" -eq 0 ]
+    [[ $output != *private_marker* ]] || false
+    systems verdict
+    [[ $output != *private_marker* ]] || false
+}
+
+@test "plan: only a full commit SHA is accepted" {
+    printf '{"inputs": {"commit": "%s"}}' "$SHA_A" >"$GITHUB_EVENT_PATH"
+    systems plan
+    [ "$status" -eq 0 ]
+    grep -qx "sha=$SHA_A" "$GITHUB_OUTPUT"
+    printf '{"inputs": {"commit": "main"}}' >"$GITHUB_EVENT_PATH"
+    systems plan
+    [ "$status" -eq 1 ]
+    [[ $output == *"commit must be a full 40-character commit SHA"* ]] || false
+}
+
+@test "only the two systems and the eight parts are accepted" {
+    SYSTEM=private_marker systems verdict
+    [ "$output" = "::error::SYSTEM is not one of the runner labels" ]
+    for value in 0 9 '' x; do
+        PART=$value systems verdict
+        [ "$output" = "::error::PART must be in 1..8" ]
+    done
+}
+
+# Commits a lock file that names SERVER to a new repository and fetches it.
+fetch_from() {
+    local server=$1 origin="$BATS_TEST_TMPDIR/$1.git"
+    git init -q "$origin"
+    git -C "$origin" config uploadpack.allowAnySHA1InWant true
+    printf 'registry = "https://pypi.org/simple"\nurl = "https://%s/x.whl"\n' "$server" >"$origin/uv.lock"
+    git -C "$origin" add uv.lock
+    git -C "$origin" -c user.name=t -c user.email=t@example.invalid commit -q -m t
+    SHA=$(git -C "$origin" rev-parse HEAD)
+    export SOURCE_TOKEN=private_marker SOURCE_URL="file://${origin%.git}"
+    RUNNER_TEMP="$BATS_TEST_TMPDIR/runner-$server" systems fetch
+}
+
+@test "fetch: a lock file with packages from PyPI only is accepted" {
+    fetch_from files.pythonhosted.org
+    [ "$status" -eq 0 ]
+    [[ $output == *"project: fetched, packages from PyPI only" ]] || false
+}
+
+@test "fetch: a lock file with another package server is refused without its name" {
+    fetch_from other-server.example
+    [ "$status" -eq 1 ]
+    [[ $output == *"::error::the lock file names a package server other than PyPI (address not shown)" ]] || false
+    [[ $output != *other-server* ]] || false
+}
+
+@test "run: two green passes, files and marks as dealt, private runner files" {
+    export GITHUB_STEP_SUMMARY="$BATS_TEST_TMPDIR/public-summary"
+    : >"$GITHUB_STEP_SUMMARY"
+    part
+    [ "$status" -eq 0 ]
+    [ "$output" = "windows-latest part 3: green, collected 2, tests 2, failures 0, errors 0, skipped 0, pytest_exit 0" ]
+    grep -q -- '-m tools.suite_parts 8 3$' "$UV_LOG"
+    grep -q -- '-n auto --dist loadgroup -m not fuzz and not replay and not nightly and not serial .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
+    grep -q -- '-m not fuzz and not replay and not nightly and serial .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
+    [ ! -s "$GITHUB_STEP_SUMMARY" ]
+}
+
+@test "run: a red test in either pass makes the part red, and both passes run" {
+    local pass
+    for pass in parallel serial; do
+        export TESTS_RED=$pass
+        part
+        [ "$status" -eq 1 ]
+        [[ ${lines[0]} == "windows-latest part 3: RED, collected 2, tests 2, failures 1, errors 0,"*" pytest_exit 1" ]] || false
+    done
+}
+
+@test "run: a pass that ends without a report is red" {
+    export TESTS_CRASH=parallel
+    part
+    [ "$status" -eq 1 ]
+    grep -qx pytest_exit=3 "$COUNTS"
+}
+
+@test "run: a pass that runs fewer tests than were collected is red" {
+    export TESTS_LOSE=parallel
+    part
+    [ "$status" -eq 1 ]
+    grep -qx tests=1 "$COUNTS"
+    grep -qx pytest_exit=0 "$COUNTS"
+}
+
+@test "run: a file in no part, in two parts or unknown stops the part, a missing line end does not" {
+    local deal
+    for deal in 'tests/test_b.py\n' 'tests/test_private_marker.py\ntests/test_b.py\ntests/test_4.py\n' \
+        'tests/test_private_marker.py\ntests/test_b.py\ntests/test_other.py\n' '\n'; do
+        DEAL=$deal systems run
+        [ "$status" -eq 1 ]
+        [ "$output" = "::error::the parts do not hold every test file exactly once" ]
+        [ ! -e "$COUNTS" ]
+    done
+    export DEAL='tests/test_private_marker.py\ntests/test_b.py'
+    part
+    [ "$status" -eq 0 ]
+    grep -q -- 'and serial .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
+}
+
+@test "run: the counts file holds six integers and nothing else" {
+    part
+    [ "$(cat "$COUNTS")" = $'collected=2\ntests=2\nfailures=0\nerrors=0\nskipped=0\npytest_exit=0' ]
+}
+
+@test "run: files that cannot be dealt or collected stop the part, which has no counts then" {
+    DEAL_EXIT=2 systems run
+    [ "$status" -eq 1 ]
+    COLLECT_EXIT=2 systems run
+    [ "$status" -eq 1 ]
+    [[ $output == *"the tests could not be collected (pytest exit 2, output only in the sealed file)"* ]] || false
+    [[ $output != *private_marker* ]] || false
+    [ ! -e "$COUNTS" ]
+    systems verdict
+    [ "$status" -eq 1 ]
+}
+
+@test "seal: one sealed file, also when nothing ran, and nothing else is public" {
+    command -v age >/dev/null || skip "age is not installed"
+    systems seal
+    [ "$status" -eq 0 ]
+    [ "$(ls "$RUNNER_TEMP/public")" = result-windows-latest-3.age ]
+    [ "$(head -n 1 "$RUNNER_TEMP/public/result-windows-latest-3.age")" = age-encryption.org/v1 ]
+    [ -z "$(ls "$RUNNER_TEMP/private/sealed")" ]
+}
+
+@test "the sealed output is uploaded only when sealing succeeded" {
+    local file="$ROOT/.github/workflows/tests-systems.yml"
+    grep -A1 -e '- name: Upload the sealed output' "$file" | grep -qx "        if: always() && steps.seal.outcome == 'success'"
+    grep -A1 -e '- name: Seal the output' "$file" | grep -qx '        id: seal'
+}
+
+# Writes the counts of all parts of both systems, all green.
+all_counts() {
+    local system part
+    export TEST_RESULT=success
+    mkdir -p "$BATS_TEST_TMPDIR/counts"
+    for system in windows-latest macos-latest; do
+        for part in 1 2 3 4 5 6 7 8; do
+            printf 'collected=5\ntests=5\nfailures=0\nerrors=0\nskipped=1\npytest_exit=0\n' \
+                >"$BATS_TEST_TMPDIR/counts/counts-$system-$part.txt"
+        done
+    done
+}
+
+@test "summary: sixteen green parts pass with the sums of each system" {
+    all_counts
+    systems summary "$BATS_TEST_TMPDIR/counts"
+    [ "$status" -eq 0 ]
+    [[ $output == *"macos-latest: collected 40"*"macos-latest: skipped 8"*"verdict: pass" ]] || false
+}
+
+@test "summary: green counts do not hide a test job that did not end well" {
+    local result
+    all_counts
+    for result in failure cancelled ''; do
+        TEST_RESULT=$result systems summary "$BATS_TEST_TMPDIR/counts"
+        [ "$status" -eq 1 ]
+        [[ $output == *"::error::the counts are green, but not every test job ended well" ]] || false
+    done
+}
+
+@test "summary: a lost part makes the run red" {
+    all_counts
+    mv "$BATS_TEST_TMPDIR/counts/counts-macos-latest-8.txt" "$BATS_TEST_TMPDIR/lost"
+    systems summary "$BATS_TEST_TMPDIR/counts"
+    [ "$status" -eq 1 ]
+    [[ $output == *"macos-latest part 8: no counts, this part is lost"*"::error::1 parts are red or lost" ]] || false
+}
+
+@test "summary: a malformed, a red and an empty part each make the run red" {
+    local text
+    for text in 'collected=x' $'collected=5\ntests=5\nfailures=1\nerrors=0\nskipped=0\npytest_exit=1' \
+        $'collected=0\ntests=0\nfailures=0\nerrors=0\nskipped=0\npytest_exit=0'; do
+        all_counts
+        printf '%s\n' "$text" >"$BATS_TEST_TMPDIR/counts/counts-macos-latest-8.txt"
+        systems summary "$BATS_TEST_TMPDIR/counts"
+        [ "$status" -eq 1 ]
+        [[ $output == *"::error::1 parts are red or lost" ]] || false
+    done
+}
+
+@test "the secrets of the workflow reach the fetch step only" {
+    local file="$ROOT/.github/workflows/tests-systems.yml"
+    [ "$(grep -c 'secrets\.' "$file")" -eq 2 ]
+    [ "$(grep -A4 -e '- name: Fetch the project' "$file" | grep -c 'secrets\.')" -eq 2 ]
+}
