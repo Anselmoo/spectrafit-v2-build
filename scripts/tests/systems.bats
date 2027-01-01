@@ -45,6 +45,12 @@ case "$*" in
         esac
         exit "${DEAL_EXIT:-0}" ;;
     *--collect-only*)
+        # COLLECT_ERRORS: the list of files with an error and the count, as pytest prints them.
+        if [[ -n ${COLLECT_ERRORS:-} ]]; then
+            printf 'tests/test_b.py::b\r\n\r\nE   private_marker\r\n'
+            printf "$COLLECT_ERRORS"
+            exit 2
+        fi
         printf 'tests/test_private_marker.py::a\r\ntests/test_b.py::b\r\n\r\n2 tests collected in 0.1s\r\n'
         exit "${COLLECT_EXIT:-0}" ;;
 esac
@@ -134,7 +140,7 @@ fetch_from() {
     : >"$GITHUB_STEP_SUMMARY"
     part
     [ "$status" -eq 0 ]
-    [ "$output" = "windows-latest part 3: green, collected 2, tests 2, failures 0, errors 0, skipped 0, pytest_exit 0" ]
+    [ "$output" = "windows-latest part 3: green, uncollected 0, collected 2, tests 2, failures 0, errors 0, skipped 0, pytest_exit 0" ]
     grep -q -- '-m tools.suite_parts 8 3$' "$UV_LOG"
     grep -q -- '-n auto --dist loadgroup -m not fuzz and not replay and not nightly and not serial .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
     grep -q -- '-m not fuzz and not replay and not nightly and serial .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
@@ -147,7 +153,7 @@ fetch_from() {
         export TESTS_RED=$pass
         part
         [ "$status" -eq 1 ]
-        [[ ${lines[0]} == "windows-latest part 3: RED, collected 2, tests 2, failures 1, errors 0,"*" pytest_exit 1" ]] || false
+        [[ ${lines[0]} == "windows-latest part 3: RED, uncollected 0, collected 2, tests 2, failures 1, errors 0,"*" pytest_exit 1" ]] || false
     done
 }
 
@@ -181,9 +187,9 @@ fetch_from() {
     grep -q -- 'and serial .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
 }
 
-@test "run: the counts file holds six integers and nothing else" {
+@test "run: the counts file holds seven integers and nothing else" {
     part
-    [ "$(cat "$COUNTS")" = $'collected=2\ntests=2\nfailures=0\nerrors=0\nskipped=0\npytest_exit=0' ]
+    [ "$(cat "$COUNTS")" = $'uncollected=0\ncollected=2\ntests=2\nfailures=0\nerrors=0\nskipped=0\npytest_exit=0' ]
 }
 
 @test "run: files that cannot be dealt or collected stop the part, which has no counts then" {
@@ -196,6 +202,46 @@ fetch_from() {
     [ ! -e "$COUNTS" ]
     systems verdict
     [ "$status" -eq 1 ]
+}
+
+@test "run: a file that cannot be collected makes the part red and the other files still run" {
+    local error
+    export TESTS_LOSE=serial
+    for error in '' ' - ImportError: private_marker'; do
+        export COLLECT_ERRORS="ERROR tests/test_private_marker.py$error\r\n1/2 tests collected (1 deselected), 1 error in 0.1s\r\n"
+        : >"$UV_LOG"
+        systems run
+        [ "$status" -eq 0 ]
+        [[ $output == *"windows-latest part 3: 1 files could not be collected (named only in the sealed file)"* ]] || false
+        [[ $output != *private_marker* ]] || false
+        systems verdict
+        [ "$status" -eq 1 ]
+        [[ ${lines[0]} == "windows-latest part 3: RED, uncollected 1, collected 1, tests 1, failures 0, errors 0, skipped 0, pytest_exit 0" ]] || false
+        [ "$(cat "$RUNNER_TEMP/private/log/uncollected.txt")" = tests/test_private_marker.py ]
+        [ "$(grep -c -- '--junitxml=.* tests/test_b.py$' "$UV_LOG")" -eq 2 ]
+        ! grep -e '--junitxml=' "$UV_LOG" | grep private_marker || false
+    done
+}
+
+@test "run: an error that is no file of this part stops the part" {
+    local text
+    for text in 'ERROR tests/conftest.py\r\n1 test collected, 1 error in 0.1s\r\n' \
+        'ERROR tests/test_private_marker.py\r\nERROR tests/sub\r\n1 test collected, 2 errors in 0.1s\r\n' \
+        'ERROR tests/test_private_marker.py\r\n'; do
+        COLLECT_ERRORS=$text systems run
+        [ "$status" -eq 1 ]
+        [[ $output == *"the tests could not be collected (pytest exit 2, output only in the sealed file)" ]] || false
+        [[ $output != *private_marker* ]] || false
+        [ ! -e "$COUNTS" ]
+    done
+}
+
+@test "run: a part in which no file can be collected is red with its counts, and no pass runs" {
+    export COLLECT_ERRORS='ERROR tests/test_private_marker.py\r\nERROR tests/test_b.py\r\nno tests collected, 2 errors in 0.1s\r\n'
+    part
+    [ "$status" -eq 1 ]
+    [[ ${lines[0]} == "windows-latest part 3: RED, uncollected 2, collected 0, tests 0,"*" pytest_exit 2" ]] || false
+    ! grep -e '--junitxml=' "$UV_LOG" || false
 }
 
 @test "seal: one sealed file, also when nothing ran, and nothing else is public" {
@@ -220,7 +266,7 @@ all_counts() {
     mkdir -p "$BATS_TEST_TMPDIR/counts"
     for system in windows-latest macos-latest; do
         for part in 1 2 3 4 5 6 7 8; do
-            printf 'collected=5\ntests=5\nfailures=0\nerrors=0\nskipped=1\npytest_exit=0\n' \
+            printf 'uncollected=0\ncollected=5\ntests=5\nfailures=0\nerrors=0\nskipped=1\npytest_exit=0\n' \
                 >"$BATS_TEST_TMPDIR/counts/counts-$system-$part.txt"
         done
     done
@@ -251,10 +297,12 @@ all_counts() {
     [[ $output == *"macos-latest part 8: no counts, this part is lost"*"::error::1 parts are red or lost" ]] || false
 }
 
-@test "summary: a malformed, a red and an empty part each make the run red" {
+@test "summary: a malformed, an uncollected, a red and an empty part each make the run red" {
     local text
-    for text in 'collected=x' $'collected=5\ntests=5\nfailures=1\nerrors=0\nskipped=0\npytest_exit=1' \
-        $'collected=0\ntests=0\nfailures=0\nerrors=0\nskipped=0\npytest_exit=0'; do
+    for text in 'collected=x' $'collected=5\ntests=5\nfailures=0\nerrors=0\nskipped=0\npytest_exit=0' \
+        $'uncollected=1\ncollected=5\ntests=5\nfailures=0\nerrors=0\nskipped=0\npytest_exit=0' \
+        $'uncollected=0\ncollected=5\ntests=5\nfailures=1\nerrors=0\nskipped=0\npytest_exit=1' \
+        $'uncollected=0\ncollected=0\ntests=0\nfailures=0\nerrors=0\nskipped=0\npytest_exit=0'; do
         all_counts
         printf '%s\n' "$text" >"$BATS_TEST_TMPDIR/counts/counts-macos-latest-8.txt"
         systems summary "$BATS_TEST_TMPDIR/counts"

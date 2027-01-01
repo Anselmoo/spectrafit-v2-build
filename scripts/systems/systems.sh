@@ -17,13 +17,16 @@ set -euo pipefail
 #            every committed tests/**/test_*.py exactly once, collect this
 #            part's files, then run them in two passes: all but the tests marked
 #            serial on all processors, then the serial ones in one process. A
-#            red first pass does not stop the second. Writes
-#            public/counts-<SYSTEM>-<PART>.txt: collected, tests, failures,
-#            errors, skipped, pytest_exit (integers only)
+#            red first pass does not stop the second. A file that cannot be
+#            collected is left out of the passes, counted in `uncollected` and
+#            named in log/uncollected.txt; its error is in log/collect.log.
+#            Writes public/counts-<SYSTEM>-<PART>.txt: uncollected (files),
+#            collected, tests, failures, errors, skipped, pytest_exit
+#            (integers only)
 #   seal     seal the logs and the JUnit reports as a tar.gz to
 #            keys/results.age.pub: public/result-<SYSTEM>-<PART>.age
-#   verdict  fail this part on a failure, an error, a non-zero pytest exit,
-#            fewer tests run than collected, or none
+#   verdict  fail this part on a file that was not collected, a failure, an
+#            error, a non-zero pytest exit, fewer tests run than collected, or none
 #   summary DIR
 #            (summary job) print one line per part and system from the counts
 #            files in DIR; fail on a missing or malformed file, on all that
@@ -61,7 +64,7 @@ readonly SOURCE_USER=spectrafit-v2-build-insider
 readonly SYSTEMS='windows-latest macos-latest'
 readonly PARTS=8
 readonly MARKS='not fuzz and not replay and not nightly'
-readonly KEYS='collected tests failures errors skipped pytest_exit'
+readonly KEYS='uncollected collected tests failures errors skipped pytest_exit'
 
 check_part() {
     case " $SYSTEMS " in
@@ -168,8 +171,31 @@ run_pass() {
     say "$SYSTEM part $PART: the $name pass exited $RC"
 }
 
+# sort_out: read the errors pytest lists at the end of log/collect.log and split the files of this
+# part: log/uncollected.txt has those with an error, log/collectable.txt the others. Fails unless the
+# files with an error are as many as the errors pytest counts, so that an error of anything else
+# (a conftest.py, a folder) is not passed over.
+sort_out() {
+    local line file errors
+    tr -d '\r' <"$logs/collect.log" | sed -n 's/^ERROR //p' >"$logs/collect-errors.txt"
+    : >"$logs/uncollected.txt"
+    : >"$logs/collectable.txt"
+    while IFS= read -r file; do
+        while IFS= read -r line; do
+            if [[ $line == "$file" || $line == "$file - "* ]]; then
+                printf '%s\n' "$file" >>"$logs/uncollected.txt"
+                continue 2
+            fi
+        done <"$logs/collect-errors.txt"
+        printf '%s\n' "$file" >>"$logs/collectable.txt"
+    done <"$logs/files-$PART.txt"
+    errors=$(tr -d '\r' <"$logs/collect.log" | sed -nE 's/^.*tests? collected.*, ([0-9]+) errors? in .*$/\1/p' | tail -n 1)
+    uncollected=$(grep -c '' "$logs/uncollected.txt" || true)
+    is_uint "$errors" && ((uncollected > 0 && uncollected == errors))
+}
+
 step_run() {
-    local logs files=() file collected exit_code key value counts='' rc=0
+    local logs files=() file uncollected=0 collected exit_code key value counts='' rc=0
     check_part
     logs=$(private_dir log)
     check_deal
@@ -179,7 +205,21 @@ step_run() {
     ((${#files[@]} > 0)) || die "this part has no test files"
     in_project "$logs/collect.log" uv run -q pytest --collect-only -q -p no:cacheprovider \
         -m "$MARKS" "${files[@]}" || rc=$?
-    [[ $rc == 0 ]] || die "the tests could not be collected (pytest exit $rc, output only in the sealed file)"
+    if [[ $rc != 0 ]]; then
+        if [[ $rc != 2 ]] || ! sort_out; then
+            die "the tests could not be collected (pytest exit $rc, output only in the sealed file)"
+        fi
+        say "$SYSTEM part $PART: $uncollected files could not be collected (named only in the sealed file)"
+        files=()
+        while IFS= read -r file; do
+            files+=("$file")
+        done <"$logs/collectable.txt"
+    fi
+    if ((${#files[@]} == 0)); then
+        printf 'uncollected=%s\ncollected=0\ntests=0\nfailures=0\nerrors=0\nskipped=0\npytest_exit=%s\n' \
+            "$uncollected" "$rc" >"$(public_dir)/counts-$SYSTEM-$PART.txt"
+        return 0
+    fi
     helper "$py/shard.py" ids "$logs/collect.log" "$logs/ids.txt" >"$logs/counts-collected.txt" ||
         die "the collected tests could not be counted"
     collected=$(value_of collected "$logs/counts-collected.txt")
@@ -197,7 +237,7 @@ step_run() {
         is_uint "$value" || die "the counts of the run are malformed"
         counts="$counts$key=$value"$'\n'
     done
-    printf 'collected=%s\n%spytest_exit=%s\n' "$collected" "$counts" "$exit_code" \
+    printf 'uncollected=%s\ncollected=%s\n%spytest_exit=%s\n' "$uncollected" "$collected" "$counts" "$exit_code" \
         >"$(public_dir)/counts-$SYSTEM-$PART.txt"
 }
 
@@ -222,7 +262,7 @@ part_line() {
         is_uint "$value" || { say "$name: malformed counts"; return 1; }
         line="$line, $key $value"
     done
-    if [[ $(value_of collected "$file") == 0 || $(value_of failures "$file") != 0 ||
+    if [[ $(value_of uncollected "$file") != 0 || $(value_of collected "$file") == 0 || $(value_of failures "$file") != 0 ||
         $(value_of errors "$file") != 0 || $(value_of pytest_exit "$file") != 0 ||
         $(value_of tests "$file") != "$(value_of collected "$file")" ]]; then
         say "$name: RED${line}"
