@@ -1,12 +1,12 @@
 name: Tests on two systems
 
 # Runs the downstream project's whole test suite at one commit on Windows and
-# macOS, in eight parts each. Steps are scripts/systems/systems.sh; its header
+# macOS, in eight parts each, or some of these parts only. Steps are scripts/systems/systems.sh; its header
 # has the details. A red test makes its part and the run red.
 # The public log has counts and exit codes only; the output and the JUnit
 # reports are uploaded sealed with age and kept 3 days. No package or source is
 # uploaded or cached.
-# Input: a full commit SHA, read from the event file.
+# Inputs: a full commit SHA and a list of parts, read from the event file.
 # Secrets: INSIDER_REPO_URL, INSIDER_TOKEN (read_repository), fetch step only.
 
 on:
@@ -15,6 +15,11 @@ on:
       commit:
         description: Full 40-character commit SHA of the downstream project
         required: true
+        type: string
+      parts:
+        description: Only these parts, such as "windows-latest/6 macos-latest/1" (empty means all)
+        required: false
+        default: ""
         type: string
 
 permissions:
@@ -35,12 +40,14 @@ jobs:
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.plan.outputs.sha }}
+      parts: ${{ steps.plan.outputs.parts }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - name: Check out the scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: Check the input
+      - name: Check the inputs
         id: plan
         run: scripts/systems/systems.sh plan
 
@@ -50,8 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        system: [windows-latest, macos-latest]
-        part: [1, 2, 3, 4, 5, 6, 7, 8]
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.system }}
     timeout-minutes: 90
     env:
@@ -131,4 +137,5 @@ jobs:
       - name: Check all parts
         env:
           TEST_RESULT: ${{ needs.test.result }}
+          ASKED_PARTS: ${{ needs.plan.outputs.parts }}
         run: scripts/systems/systems.sh summary "$RUNNER_TEMP/counts"

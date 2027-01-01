@@ -25,7 +25,7 @@ setup() {
     : >"$SRC/tests/helper.py"
     git init -q "$SRC"
     git -C "$SRC" add tests
-    # Two tests, one of them serial. CR line ends, as Python writes them on
+    # Two tests, one of them serial, and none of a group unless TESTS_GROUP is set. CR line ends, as Python writes them on
     # Windows. TESTS_RED names the pass that fails, TESTS_LOSE one that runs
     # nothing, TESTS_CRASH one that ends without a report.
     cat >"$BATS_TEST_TMPDIR/bin/uv" <<'STUB'
@@ -56,13 +56,14 @@ case "$*" in
 esac
 pass=parallel
 [[ "$*" != *' and serial '* ]] || pass=serial
+[[ "$*" != *' and xdist_group '* ]] || pass=groups
 echo "private_marker $pass"
 echo private_marker >>"$GITHUB_STEP_SUMMARY"
 for arg; do
     case $arg in --junitxml=*) xml=${arg#*=} ;; esac
 done
 [[ ${TESTS_CRASH:-} != "$pass" ]] || exit 3
-if [[ ${TESTS_LOSE:-} == "$pass" ]]; then
+if [[ ${TESTS_LOSE:-} == "$pass" || ($pass == groups && -z ${TESTS_GROUP:-}) ]]; then
     echo '<testsuites><testsuite/></testsuites>' >"$xml"
     exit 5
 fi
@@ -100,6 +101,41 @@ part() {
     [[ $output == *"commit must be a full 40-character commit SHA"* ]] || false
 }
 
+# Runs plan with the input PARTS.
+plan_parts() {
+    : >"$GITHUB_OUTPUT"
+    printf '{"inputs": {"commit": "%s", "parts": "%s"}}' "$SHA_A" "$1" >"$GITHUB_EVENT_PATH"
+    systems plan
+}
+
+@test "plan: no list of parts means all sixteen" {
+    local value
+    for value in '' '  '; do
+        plan_parts "$value"
+        [ "$status" -eq 0 ]
+        [ "$(sed -n 's/^parts=//p' "$GITHUB_OUTPUT" | wc -w)" -eq 16 ]
+        [ "$(sed -n 's/^matrix=//p' "$GITHUB_OUTPUT" | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))')" -eq 16 ]
+    done
+}
+
+@test "plan: a list of parts is taken once each and in order" {
+    plan_parts 'macos-latest/1  windows-latest/6 macos-latest/1'
+    [ "$status" -eq 0 ]
+    grep -qx 'parts=windows-latest/6 macos-latest/1' "$GITHUB_OUTPUT"
+    grep -qxF 'matrix=[{"system":"windows-latest","part":6},{"system":"macos-latest","part":1}]' "$GITHUB_OUTPUT"
+}
+
+@test "plan: a part that does not exist is refused, and nothing is set" {
+    local value
+    for value in 6 windows-latest windows-latest/0 windows-latest/9 ubuntu-latest/1 'windows-latest/6,7' \
+        'windows-latest/6 x' '.*' 'windows.latest/6' '-e'; do
+        plan_parts "$value"
+        [ "$status" -eq 1 ]
+        [ "$output" = "::error::parts must be empty or a list of SYSTEM/PART, such as windows-latest/6" ]
+        [ ! -s "$GITHUB_OUTPUT" ]
+    done
+}
+
 @test "only the two systems and the eight parts are accepted" {
     SYSTEM=private_marker systems verdict
     [ "$output" = "::error::SYSTEM is not one of the runner labels" ]
@@ -135,21 +171,37 @@ fetch_from() {
     [[ $output != *other-server* ]] || false
 }
 
-@test "run: two green passes, files and marks as dealt, private runner files" {
+@test "run: green passes, files and marks as dealt, private runner files" {
     export GITHUB_STEP_SUMMARY="$BATS_TEST_TMPDIR/public-summary"
     : >"$GITHUB_STEP_SUMMARY"
     part
     [ "$status" -eq 0 ]
     [ "$output" = "windows-latest part 3: green, uncollected 0, collected 2, tests 2, failures 0, errors 0, skipped 0, pytest_exit 0" ]
     grep -q -- '-m tools.suite_parts 8 3$' "$UV_LOG"
-    grep -q -- '-n auto --dist loadgroup -m not fuzz and not replay and not nightly and not serial .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
+    grep -q -- '-n auto --dist load -m not fuzz and not replay and not nightly and not serial and not xdist_group .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
+    grep -q -- '-n auto --dist loadgroup --max-worker-restart=0 -m not fuzz and not replay and not nightly and not serial and xdist_group .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
     grep -q -- '-m not fuzz and not replay and not nightly and serial .* tests/test_private_marker.py tests/test_b.py$' "$UV_LOG"
     [ ! -s "$GITHUB_STEP_SUMMARY" ]
 }
 
-@test "run: a red test in either pass makes the part red, and both passes run" {
+@test "run: every pass names its tests and ends one that takes too long" {
+    part
+    [ "$(grep -c -e '--junitxml=' "$UV_LOG")" -eq 3 ]
+    [ "$(grep -c -e ' -v -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true .*--junitxml=' "$UV_LOG")" -eq 3 ]
+}
+
+@test "run: the tests of a group are counted with the others" {
+    export TESTS_GROUP=1
+    part
+    grep -qx tests=3 "$COUNTS"
+}
+
+@test "run: a red test in any pass makes the part red, and all passes run" {
     local pass
-    for pass in parallel serial; do
+    export TESTS_GROUP=1 TESTS_LOSE
+    for pass in parallel groups serial; do
+        TESTS_LOSE=serial
+        [[ $pass != serial ]] || TESTS_LOSE=parallel
         export TESTS_RED=$pass
         part
         [ "$status" -eq 1 ]
@@ -218,7 +270,7 @@ fetch_from() {
         [ "$status" -eq 1 ]
         [[ ${lines[0]} == "windows-latest part 3: RED, uncollected 1, collected 1, tests 1, failures 0, errors 0, skipped 0, pytest_exit 0" ]] || false
         [ "$(cat "$RUNNER_TEMP/private/log/uncollected.txt")" = tests/test_private_marker.py ]
-        [ "$(grep -c -- '--junitxml=.* tests/test_b.py$' "$UV_LOG")" -eq 2 ]
+        [ "$(grep -c -- '--junitxml=.* tests/test_b.py$' "$UV_LOG")" -eq 3 ]
         ! grep -e '--junitxml=' "$UV_LOG" | grep private_marker || false
     done
 }
@@ -262,7 +314,8 @@ fetch_from() {
 # Writes the counts of all parts of both systems, all green.
 all_counts() {
     local system part
-    export TEST_RESULT=success
+    export TEST_RESULT=success ASKED_PARTS
+    ASKED_PARTS=$(echo windows-latest/{1..8} macos-latest/{1..8})
     mkdir -p "$BATS_TEST_TMPDIR/counts"
     for system in windows-latest macos-latest; do
         for part in 1 2 3 4 5 6 7 8; do
@@ -277,6 +330,28 @@ all_counts() {
     systems summary "$BATS_TEST_TMPDIR/counts"
     [ "$status" -eq 0 ]
     [[ $output == *"macos-latest: collected 40"*"macos-latest: skipped 8"*"verdict: pass" ]] || false
+    [[ $output != *"only "* ]] || false
+}
+
+@test "summary: a run of some parts checks these and says that it is not the whole" {
+    all_counts
+    rm "$BATS_TEST_TMPDIR"/counts/counts-macos-* "$BATS_TEST_TMPDIR"/counts/counts-windows-latest-[1-57-8].txt
+    ASKED_PARTS=windows-latest/6 systems summary "$BATS_TEST_TMPDIR/counts"
+    [ "$status" -eq 0 ]
+    [[ $output == *"windows-latest: collected 5"*"only 1 of 16 parts were asked for"*"verdict: pass" ]] || false
+    [[ $output != *macos* ]] || false
+    ASKED_PARTS='windows-latest/6 windows-latest/7' systems summary "$BATS_TEST_TMPDIR/counts"
+    [ "$status" -eq 1 ]
+    [[ $output == *"windows-latest part 7: no counts, this part is lost"* ]] || false
+}
+
+@test "summary: a missing or malformed list of parts is refused" {
+    local value
+    all_counts
+    for value in '' windows-latest/9; do
+        ASKED_PARTS=$value systems summary "$BATS_TEST_TMPDIR/counts"
+        [ "$status" -eq 1 ]
+    done
 }
 
 @test "summary: green counts do not hide a test job that did not end well" {
