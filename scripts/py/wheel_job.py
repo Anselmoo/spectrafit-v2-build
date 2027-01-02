@@ -1,21 +1,30 @@
-"""Read one job of the downstream project so that it can run away from its own repository.
+"""Read the jobs of the downstream project so that they can run away from its own repository.
 
 Usage:
-    python -I wheel_job.py steps SOURCE SYSTEM OUT
+    python -I wheel_job.py matrix SOURCE wheel|all
+    python -I wheel_job.py steps SOURCE SYSTEM OUT JOB ROW
     python -I wheel_job.py lock LOCK_FILE CORE_HASHES
     python -I wheel_job.py help FOLDER PROGRAM...
 
-``steps`` finds the one workflow in SOURCE with a job ``wheel`` and writes its steps for the
-runner label SYSTEM (``windows-latest``) to the folder OUT, line ends LF:
+The jobs are those of the one workflow in SOURCE that has a job ``wheel``.
+
+``matrix`` prints one line of JSON, the list of the runs that the jobs need: each has ``job``, ``row``
+(1, 2, ... within the job), ``system`` (the runner label), ``minutes`` (the time limit of the job
+and `MARGIN` for fetching and sealing) and ``node`` (whether it asks for Node.js). ``all`` takes
+every job but the closing one, ``all-checks``, which only waits for the others: it has to wait for
+each of them, so that no job is passed over.
+
+``steps`` writes the steps of one of these runs to the folder OUT, line ends LF:
 
 - ``plan.txt``: per step ``<number> run|action|other``; ``action`` is a step that uses an action
   (the caller has done the same), ``other`` one for another system
-- ``<number>.sh``: the script of each ``run`` step
+- ``<number>.sh``: the script of each ``run`` step; ``<number>.env``: its own environment
 - ``env.txt``: the environment of the workflow and the job, ``NAME=VALUE``
-- ``uv.txt``: the uv version the job asks for
+- ``uv.txt`` and ``node.txt``: the version the job asks for; empty when it asks for none
+- ``minutes.txt``: the time limit of the job
 - ``programs.txt``: the console programs of the project
 
-Only the forms the job needs are understood. Anything else ends with exit code 4, because a step
+Only the forms the jobs need are understood. Anything else ends with exit code 4, because a step
 that runs in another way than on its own repository would prove nothing.
 
 ``lock`` checks that LOCK_FILE names no server but PyPI (else exit code 3) and that its
@@ -26,9 +35,10 @@ listed there (else exit code 5).
 Exit code 1 when a page fails or the first page lists no command.
 
 Standard error and the output of ``help`` may quote private source: callers keep them off the
-public log. ``steps`` needs PyYAML. Exit code 2: usage error.
+public log. ``matrix`` and ``steps`` need PyYAML. Exit code 2: usage error.
 """
 
+import json
 import re
 import subprocess
 import sys
@@ -37,8 +47,17 @@ from pathlib import Path
 
 PUBLIC_HOSTS = {"pypi.org", "files.pythonhosted.org"}
 JOB_KEYS = {"name", "needs", "runs-on", "timeout-minutes", "strategy", "env", "steps"}
-STEP_KEYS = {"name", "if", "uses", "with", "run"}
-ACTIONS = {"actions/checkout", "astral-sh/setup-uv"}
+STEP_KEYS = {"name", "if", "uses", "with", "run", "env"}
+ACTIONS = {
+    "actions/checkout": {"persist-credentials"},
+    "actions/setup-node": {"node-version", "cache"},
+    "astral-sh/setup-uv": {"version"},
+}
+"""The actions whose work the caller does, with the settings it knows."""
+CLOSING = "all-checks"
+MARGIN = 15
+ALWAYS = "${{ !cancelled() }}"
+JOB_NAME = re.compile(r"[a-z][a-z0-9-]*")
 SYSTEMS = {"ubuntu-latest": "Linux", "macos-latest": "macOS", "windows-latest": "Windows"}
 EXPRESSION = re.compile(r"\$\{\{\s*(env|matrix)\.(\w+)\s*\}\}")
 CONDITION = re.compile(r"runner\.os == '(\w+)'")
@@ -85,51 +104,171 @@ def only_keys(table: dict[str, object], allowed: set[str]) -> None:
         raise UnknownFormError(f"unknown keys {sorted(extra)}")
 
 
-def write_steps(workflow: dict, system: str, out: Path) -> None:
-    """Write the steps of the job ``wheel`` for one system.
+def rows_of(job: dict) -> list[dict[str, str]]:
+    """List the values of a job's matrix, one table per run.
+
+    Args:
+        job: The job.
+
+    Returns:
+        The tables; a single empty one for a job without a matrix.
+
+    Raises:
+        UnknownFormError: If the matrix is neither a list ``include`` nor a list of one name.
+    """
+    if "strategy" not in job:
+        return [{}]
+    only_keys(job["strategy"], {"fail-fast", "matrix"})
+    matrix = job["strategy"]["matrix"]
+    if len(matrix) != 1:
+        raise UnknownFormError(f"a matrix of {len(matrix)} names")
+    ((name, values),) = matrix.items()
+    if not isinstance(values, list) or not values:
+        raise UnknownFormError("a matrix without a list")
+    rows = values if name == "include" else [{name: value} for value in values]
+    return [{key: str(value) for key, value in row.items()} for row in rows]
+
+
+def runs_of(workflow: dict, chosen: str) -> list[dict[str, object]]:
+    """List the runs that the jobs of the workflow need.
+
+    Args:
+        workflow: The parsed workflow.
+        chosen: ``all``, or the name of one job.
+
+    Returns:
+        What ``matrix`` prints.
+
+    Raises:
+        UnknownFormError: If a job is not in a form this program understands, or the closing job
+            does not wait for every other one.
+    """
+    jobs = workflow["jobs"]
+    names = [name for name in jobs if name != CLOSING] if chosen == "all" else [chosen]
+    if chosen == "all" and sorted(jobs[CLOSING]["needs"]) != sorted(names):
+        raise UnknownFormError("the closing job does not wait for every other job")
+    runs: list[dict[str, object]] = []
+    for name in names:
+        job = jobs[name]
+        only_keys(job, JOB_KEYS)
+        if JOB_NAME.fullmatch(name) is None:
+            raise UnknownFormError("the name of a job")
+        for number, row in enumerate(rows_of(job), start=1):
+            system = fill(job["runs-on"], {"matrix": row, "env": {}})
+            if system not in SYSTEMS:
+                raise UnknownFormError("a runner label")
+            uses = [step.get("uses", "") for step in job["steps"]]
+            runs.append(
+                {
+                    "job": name,
+                    "row": number,
+                    "system": system,
+                    "minutes": int(job["timeout-minutes"]) + MARGIN,
+                    "node": any(action.startswith("actions/setup-node@") for action in uses),
+                }
+            )
+    return runs
+
+
+def applies(step: dict, system: str) -> bool:
+    """Tell whether a step is for a system.
+
+    Args:
+        step: The step.
+        system: The runner label.
+
+    Returns:
+        Whether it is.
+
+    Raises:
+        UnknownFormError: On a condition of another form.
+    """
+    condition = step.get("if", ALWAYS)
+    if condition == ALWAYS:
+        return True
+    match = CONDITION.fullmatch(condition)
+    if match is None:
+        raise UnknownFormError("the condition of a step")
+    return match[1] == SYSTEMS[system]
+
+
+def write_steps(workflow: dict, system: str, out: Path, name: str, number: int) -> None:
+    """Write the steps of one run.
 
     Args:
         workflow: The parsed workflow.
         system: The runner label.
         out: The folder to write to.
+        name: The job.
+        number: Its row, from 1.
 
     Raises:
         UnknownFormError: If the job is not in a form this program understands.
     """
-    job = workflow["jobs"]["wheel"]
-    only_keys(job, JOB_KEYS)
     if workflow.get("defaults") != {"run": {"shell": "bash"}}:
         raise UnknownFormError("the shell is not bash")
-    rows = [row for row in job["strategy"]["matrix"]["include"] if row["os"] == system]
-    if len(rows) != 1:
-        raise UnknownFormError(f"{len(rows)} matrix rows for {system}")
-    values = {"matrix": {key: str(value) for key, value in rows[0].items()}, "env": {}}
+    known = [run for run in runs_of(workflow, name) if run["row"] == number]
+    if [run["system"] for run in known] != [system]:
+        raise UnknownFormError(f"no row {number} for {system}")
+    job = workflow["jobs"][name]
+    values = {"matrix": rows_of(job)[number - 1], "env": {}}
     for table in (workflow.get("env") or {}, job.get("env") or {}):
-        values["env"].update({key: fill(value, values) for key, value in table.items()})
-    if any("\n" in value for value in values["env"].values()):
-        raise UnknownFormError("an environment value with a line break")
+        values["env"].update(filled(table, values))
     plan = []
-    uv = ""
-    for number, step in enumerate(job["steps"], start=1):
+    asked = {"astral-sh/setup-uv": "", "actions/setup-node": ""}
+    for place, step in enumerate(job["steps"], start=1):
         only_keys(step, STEP_KEYS)
-        condition = CONDITION.fullmatch(step.get("if", f"runner.os == '{SYSTEMS[system]}'"))
-        if condition is None:
-            raise UnknownFormError(f"the condition of step {number}")
-        if condition[1] != SYSTEMS[system]:
-            plan.append(f"{number} other")
+        if not applies(step, system):
+            plan.append(f"{place} other")
         elif "uses" in step:
             action = step["uses"].split("@")[0]
-            if action not in ACTIONS:
-                raise UnknownFormError(f"the action of step {number}")
-            if action == "astral-sh/setup-uv":
-                uv = fill(step["with"]["version"], values)
-            plan.append(f"{number} action")
+            if action not in ACTIONS or "env" in step:
+                raise UnknownFormError(f"the action of step {place}")
+            settings = step.get("with") or {}
+            only_keys(settings, ACTIONS[action])
+            if action in asked:
+                version = "version" if action == "astral-sh/setup-uv" else "node-version"
+                asked[action] = fill(settings[version], values)
+            plan.append(f"{place} action")
         else:
-            write(out / f"{number}.sh", fill(step["run"], values))
-            plan.append(f"{number} run")
+            write(out / f"{place}.sh", fill(step["run"], values))
+            write_table(out / f"{place}.env", filled(step.get("env") or {}, values))
+            plan.append(f"{place} run")
     write(out / "plan.txt", "\n".join(plan))
-    write(out / "env.txt", "\n".join(f"{key}={value}" for key, value in values["env"].items()))
-    write(out / "uv.txt", uv)
+    write_table(out / "env.txt", values["env"])
+    write(out / "minutes.txt", str(int(job["timeout-minutes"])))
+    write(out / "uv.txt", asked["astral-sh/setup-uv"])
+    write(out / "node.txt", asked["actions/setup-node"])
+
+
+def filled(table: dict[str, object], values: dict[str, dict[str, str]]) -> dict[str, str]:
+    """Replace the expressions in a table of environment values.
+
+    Args:
+        table: The table as read from the workflow.
+        values: The names and values of ``env`` and ``matrix``.
+
+    Returns:
+        The table without expressions.
+
+    Raises:
+        UnknownFormError: On an unknown expression or a value with a line break.
+    """
+    done = {key: fill(value, values) for key, value in table.items()}
+    if any("\n" in value for value in done.values()):
+        raise UnknownFormError("an environment value with a line break")
+    return done
+
+
+def write_table(path: Path, table: dict[str, str]) -> None:
+    """Write environment values, one ``NAME=VALUE`` per line; an empty file for none.
+
+    Args:
+        path: The file.
+        table: The values.
+    """
+    text = "".join(f"{key}={value}\n" for key, value in table.items())
+    path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def write(path: Path, text: str) -> None:
@@ -142,28 +281,56 @@ def write(path: Path, text: str) -> None:
     path.write_text(text.rstrip("\n") + "\n", encoding="utf-8", newline="\n")
 
 
-def steps(source: Path, system: str, out: Path) -> int:
-    """Run the command ``steps``.
+def read_workflow(texts: list[str]) -> dict:
+    """Find the workflow with the job ``wheel``.
 
     Args:
-        source: The checkout of the downstream project.
-        system: The runner label.
-        out: The folder to write to.
+        texts: The workflow files of the project.
+
+    Returns:
+        The parsed workflow.
+
+    Raises:
+        UnknownFormError: If not exactly one has the job.
+    """
+    import yaml  # only the commands that read a workflow need the package
+
+    found = [document for text in texts if "wheel" in (document := yaml.safe_load(text))["jobs"]]
+    if len(found) != 1:
+        raise UnknownFormError(f"{len(found)} workflows with the job")
+    return found[0]
+
+
+def of_source(source: Path) -> dict:
+    """Read the workflow from a checkout of the downstream project.
+
+    Args:
+        source: The checkout.
+
+    Returns:
+        The parsed workflow.
+    """
+    files = sorted((source / ".github" / "workflows").glob("*.yml"))
+    return read_workflow([path.read_text(encoding="utf-8") for path in files])
+
+
+def reading(command: list[str]) -> int:
+    """Run the command ``matrix`` or ``steps``.
+
+    Args:
+        command: The arguments, checked for their number only.
 
     Returns:
         The exit code.
     """
-    import yaml  # only this command needs the package
-
+    source = Path(command[1])
     try:
-        found = [
-            document
-            for path in sorted((source / ".github" / "workflows").glob("*.yml"))
-            if "wheel" in (document := yaml.safe_load(path.read_text(encoding="utf-8")))["jobs"]
-        ]
-        if len(found) != 1:
-            raise UnknownFormError(f"{len(found)} workflows with the job")
-        write_steps(found[0], system, out)
+        workflow = of_source(source)
+        if command[0] == "matrix":
+            print(json.dumps(runs_of(workflow, command[2]), separators=(",", ":")))
+            return 0
+        out = Path(command[3])
+        write_steps(workflow, command[2], out, command[4], int(command[5]))
         project = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))
         write(out / "programs.txt", "\n".join(project["project"]["scripts"]))
     except (UnknownFormError, KeyError, TypeError, AttributeError, OSError, ValueError) as error:
@@ -251,13 +418,15 @@ def main(argv: list[str]) -> int:
         The exit code.
     """
     match argv:
-        case ["steps", source, system, out] if system in SYSTEMS:
-            return steps(Path(source), system, Path(out))
+        case ["matrix", _, "wheel" | "all"]:
+            return reading(argv)
+        case ["steps", _, system, _, _, row] if system in SYSTEMS and row.isdigit():
+            return reading(argv)
         case ["lock", lock_file, core_hashes]:
             return lock(Path(lock_file), Path(core_hashes))
         case ["help", folder, first, *more]:
             return show_help(Path(folder), [first, *more])
-    print("usage: wheel_job.py steps|lock|help ...", file=sys.stderr)
+    print("usage: wheel_job.py matrix|steps|lock|help ...", file=sys.stderr)
     return 2
 
 

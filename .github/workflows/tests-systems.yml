@@ -7,7 +7,10 @@ name: Tests on two systems
 # reports are uploaded sealed with age and kept 3 days. No package or source is
 # uploaded or cached.
 # Inputs: a full commit SHA and a list of parts, read from the event file.
+# The name of a run holds the commit, so that a run can be found for it.
 # Secrets: INSIDER_REPO_URL, INSIDER_TOKEN (read_repository), fetch step only.
+
+run-name: tests on two systems at ${{ inputs.commit }}
 
 on:
   workflow_dispatch:

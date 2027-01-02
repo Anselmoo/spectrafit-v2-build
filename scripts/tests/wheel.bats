@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
-# The wheel test on three systems: scripts/wheel/wheel.sh (input check, the run
-# of a job with fixed public lines) and scripts/py/wheel_job.py (the lock file
-# check, the command list of a help page). All names and outputs are synthetic;
+# The project's own jobs at one commit: scripts/wheel/wheel.sh (input check, the
+# run of a job with fixed public lines) and scripts/py/wheel_job.py (the jobs
+# and steps of a workflow, the lock file check, the command list of a help page). All names and outputs are synthetic;
 # their private markers must stay off the public output.
 
 load helpers
@@ -14,11 +14,15 @@ setup() {
     export RUNNER_TEMP="$BATS_TEST_TMPDIR/runner"
     export GITHUB_OUTPUT="$BATS_TEST_TMPDIR/output"
     export GITHUB_EVENT_PATH="$BATS_TEST_TMPDIR/e.json"
-    export SHA=$SHA_A SYSTEM=ubuntu-latest
+    export SHA=$SHA_A SYSTEM=ubuntu-latest JOB_NAME=wheel JOB_ROW=1
     STEPS="$RUNNER_TEMP/private/steps"
     mkdir -p "$STEPS" "$RUNNER_TEMP/private/src"
     : >"$GITHUB_OUTPUT"
     printf 'GREETING=hello\n' >"$STEPS/env.txt"
+    echo 5 >"$STEPS/minutes.txt"
+    for n in 1 2 3 4; do
+        : >"$STEPS/$n.env"
+    done
 }
 
 wheel() {
@@ -42,6 +46,14 @@ lock_file() {
     wheel plan
     [ "$status" -eq 0 ]
     grep -qx "sha=$SHA_A" "$GITHUB_OUTPUT"
+    grep -qx "jobs=wheel" "$GITHUB_OUTPUT"
+    printf '{"inputs": {"commit": "%s", "jobs": "all"}}' "$SHA_A" >"$GITHUB_EVENT_PATH"
+    wheel plan
+    [ "$status" -eq 0 ]
+    grep -qx "jobs=all" "$GITHUB_OUTPUT"
+    printf '{"inputs": {"commit": "%s", "jobs": "lint"}}' "$SHA_A" >"$GITHUB_EVENT_PATH"
+    wheel plan
+    [ "$status" -eq 1 ]
     printf '{"inputs": {"commit": "main"}}' >"$GITHUB_EVENT_PATH"
     wheel plan
     [ "$status" -eq 1 ]
@@ -115,5 +127,125 @@ EOF
 
 @test "help: a first page without commands is red" {
     tool 'x' 0
+    [ "$status" -eq 1 ]
+}
+
+@test "job: the environment of a step is its own, and the names of this workflow stay out" {
+    printf '1 run\n2 run\n' >"$STEPS/plan.txt"
+    printf 'GREETING=bye\nONLY=a b\n' >"$STEPS/1.env"
+    # shellcheck disable=SC2016 # expanded by the step itself
+    printf '[ "$GREETING/$ONLY" = "bye/a b" ]; [ -z "${SHA-}${SYSTEM-}${JOB_NAME-}${JOB_ROW-}" ]\n' >"$STEPS/1.sh"
+    # shellcheck disable=SC2016
+    printf '[ "$GREETING/${ONLY-none}" = hello/none ]\n' >"$STEPS/2.sh"
+    wheel job
+    [ "$status" -eq 0 ]
+}
+
+@test "job: a job that takes longer than its limit is red" {
+    printf '1 run\n' >"$STEPS/plan.txt"
+    printf 'sleep 2\n' >"$STEPS/1.sh"
+    echo 0 >"$STEPS/minutes.txt"
+    wheel job
+    [ "$status" -eq 1 ]
+    [[ $output == *"longer than its limit of 0 minutes"* ]] || false
+}
+
+@test "job: of a pytest run only the counts of its last line are public" {
+    printf '1 run\n2 run\n3 run\n' >"$STEPS/plan.txt"
+    printf 'echo "== 9 passed in 1.0s =="; printf "\\033[31m=== 2 failed, 3 passed, 1 skipped in 61.20s (0:01:01) ===\\033[0m\\r\\n"; echo private_marker\n' >"$STEPS/1.sh"
+    printf 'echo "7 passed in 0.1s"\n' >"$STEPS/2.sh"
+    printf 'echo "3 private_marker in 0.1s"\n' >"$STEPS/3.sh"
+    wheel job
+    [ "$status" -eq 0 ]
+    [[ ${lines[0]} == "step 1 of 3: exit 0, "*" s, tests: 2 failed, 3 passed, 1 skipped" ]] || false
+    [[ ${lines[1]} == *" s, tests: 7 passed" ]] || false
+    [[ ${lines[2]} =~ ^step\ 3\ of\ 3:\ exit\ 0,\ [0-9]+\ s$ ]] || false
+}
+
+# A project whose workflow has two jobs, one with two rows and one on two
+# systems, and the closing job, which waits for NEEDS.
+project() {
+    SOURCE="$BATS_TEST_TMPDIR/project"
+    mkdir -p "$SOURCE/.github/workflows" "$BATS_TEST_TMPDIR/out"
+    printf '[project.scripts]\ntool = "x:y"\n' >"$SOURCE/pyproject.toml"
+    cat >"$SOURCE/.github/workflows/tests.yml" <<EOF
+defaults: { run: { shell: bash } }
+env: { NODE: "26.1.0" }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy: { fail-fast: false, matrix: { part: [1, 2] } }
+    env: { PART: "\${{ matrix.part }}" }
+    steps:
+      - uses: actions/setup-node@abc
+        with: { node-version: "\${{ env.NODE }}", cache: npm }
+      - run: echo one
+        env: { ONLY: here }
+      - if: \${{ !cancelled() }}
+        run: echo two
+      - if: runner.os == 'Windows'
+        run: echo three
+  wheel:
+    runs-on: \${{ matrix.os }}
+    timeout-minutes: 20
+    strategy: { matrix: { include: [{ os: macos-latest }, { os: windows-latest }] } }
+    steps:
+      - run: echo four
+  all-checks:
+    needs: $1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps: [{ run: echo }]
+${2-}
+EOF
+}
+
+@test "matrix: every job and row but the closing one, and one that it does not wait for is refused" {
+    needs_yaml
+    project '[test, wheel]'
+    job_py matrix "$SOURCE" all
+    [ "$status" -eq 0 ]
+    [ "$output" = '[{"job":"test","row":1,"system":"ubuntu-latest","minutes":75,"node":true},{"job":"test","row":2,"system":"ubuntu-latest","minutes":75,"node":true},{"job":"wheel","row":1,"system":"macos-latest","minutes":35,"node":false},{"job":"wheel","row":2,"system":"windows-latest","minutes":35,"node":false}]' ]
+    job_py matrix "$SOURCE" wheel
+    [[ $status -eq 0 && $output != *'"job":"test"'* ]] || false
+    project '[wheel]'
+    job_py matrix "$SOURCE" all
+    [ "$status" -eq 4 ]
+}
+
+@test "steps: rows, conditions, environments and the asked versions" {
+    needs_yaml
+    project '[test, wheel]'
+    local out="$BATS_TEST_TMPDIR/out"
+    job_py steps "$SOURCE" ubuntu-latest "$out" test 2
+    [ "$status" -eq 0 ]
+    [ "$(tr '\n' , <"$out/plan.txt")" = "1 action,2 run,3 run,4 other," ]
+    [ "$(cat "$out/2.env")" = ONLY=here ]
+    [ ! -s "$out/3.env" ]
+    grep -qx PART=2 "$out/env.txt"
+    [ "$(cat "$out/node.txt")" = 26.1.0 ]
+    [ "$(cat "$out/minutes.txt")" = 60 ]
+    job_py steps "$SOURCE" ubuntu-latest "$out" test 3
+    [ "$status" -eq 4 ]
+    job_py steps "$SOURCE" ubuntu-latest "$out" wheel 1
+    [ "$status" -eq 4 ]
+}
+
+@test "steps: a job with a key this program does not know is refused" {
+    needs_yaml
+    project '[test, wheel, more]' '  more: { runs-on: ubuntu-latest, timeout-minutes: 5, continue-on-error: true, steps: [{ run: echo }] }'
+    job_py matrix "$SOURCE" all
+    [ "$status" -eq 4 ]
+}
+
+@test "summary: green only when every run passed" {
+    export MATRIX='[{"job":"a"},{"job":"b"}]' RUN_RESULT=success
+    wheel summary
+    [ "$status" -eq 0 ]
+    [ "$output" = "verdict: pass, 2 runs" ]
+    RUN_RESULT=failure wheel summary
+    [ "$status" -eq 1 ]
+    MATRIX='' wheel summary
     [ "$status" -eq 1 ]
 }
