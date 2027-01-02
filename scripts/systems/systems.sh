@@ -1,34 +1,57 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Steps of tests-systems.yml: the downstream project's test suite at one commit
-# on Windows and macOS, in PARTS parts per system, with counts in the public
-# log and everything else in a sealed file.
+# on Windows and macOS, in PARTS parts per system or in some of them only, with
+# counts in the public log and everything else in a sealed file.
 #
 # Usage: systems.sh plan|fetch|install|run|seal|verdict|summary DIR
 #
-#   plan     (plan job) check the input `commit` and the recipient of the
-#            sealed files; set the output `sha`
+#   plan     (plan job) check the inputs `commit` and `parts` and the recipient
+#            of the sealed files. `parts` is a list such as
+#            "windows-latest/6 macos-latest/1"; empty means all parts. Set the
+#            outputs `sha`, `parts` (the list, in order, each part once) and
+#            `matrix` (the same as JSON for the test job)
 #   fetch    fetch the project at SHA into $RUNNER_TEMP/private/src; refuse a
 #            lock file that names a server other than PyPI, so that no registry
-#            credential is needed here
+#            credential is needed here. The files keep the line ends of the
+#            commit (core.autocrlf=false) on Windows too. A user's own clone
+#            there may get CRLF instead: what goes wrong only then is NOT
+#            covered by this run
 #   install  uv sync --locked, then npm ci --ignore-scripts
 #   run      the project deals its test files to the parts itself
 #            (python -m tools.suite_parts). Check that the parts together hold
 #            every committed tests/**/test_*.py exactly once, collect this
-#            part's files, then run them in two passes: all but the tests marked
-#            serial on all processors, then the serial ones in one process. A
-#            red first pass does not stop the second. Writes
-#            public/counts-<SYSTEM>-<PART>.txt: collected, tests, failures,
-#            errors, skipped, pytest_exit (integers only)
+#            part's files, then run them in three passes: the tests without a
+#            mark serial or xdist_group on all processors, those of an
+#            xdist_group with each group on one worker, and the serial ones in
+#            one process. A red pass does not stop the next. The logs name each
+#            test as it starts and ends. Two limits apply. A test that takes
+#            longer than TEST_LIMIT seconds is ended with its worker, its stack
+#            in the log; the first pass should then go on with a new worker.
+#            But a pass can also stand still from there on (seen on Windows,
+#            and with pytest-xdist 3.8 under loadgroup, so the other two do not
+#            replace a worker). So each pass as a whole is killed after its own
+#            limit (LIMIT_*, together below the limit of the job), which leaves
+#            the time for the next passes and for `seal`. A pass without a
+#            report of its own, killed or not, gets one from the results so
+#            far, in which a test that started and did not end is an error
+#            (py/watched_pytest.py); log/unended-<pass>.txt names these tests.
+#            A file that cannot be collected is left out of the passes, counted
+#            in `uncollected` and named in log/uncollected.txt; its error is in
+#            log/collect.log.
+#            Writes public/counts-<SYSTEM>-<PART>.txt: uncollected (files),
+#            collected, tests, failures, errors, skipped, pytest_exit
+#            (integers only)
 #   seal     seal the logs and the JUnit reports as a tar.gz to
 #            keys/results.age.pub: public/result-<SYSTEM>-<PART>.age
-#   verdict  fail this part on a failure, an error, a non-zero pytest exit,
-#            fewer tests run than collected, or none
+#   verdict  fail this part on a file that was not collected, a failure, an
+#            error, a non-zero pytest exit, fewer tests run than collected, or none
 #   summary DIR
-#            (summary job) print one line per part and system from the counts
-#            files in DIR; fail on a missing or malformed file, on all that
-#            `verdict` fails on, and when TEST_RESULT, the result of the test
-#            jobs, is not "success"
+#            (summary job) print one line per part in ASKED_PARTS (the plan's
+#            output `parts`) and the sums per system from the counts files in
+#            DIR, and say when these are not all parts; fail on a missing or
+#            malformed file, on all that `verdict` fails on, and when
+#            TEST_RESULT, the result of the test jobs, is not "success"
 #
 # Text recognition is not installed on these systems, so the tests that need it
 # are skipped and appear in that count. With SF_REQUIRE_KATEX=1 a test that
@@ -38,7 +61,7 @@ set -euo pipefail
 # (GITHUB_OUTPUT and the like) they see are private ones.
 # Environment: SHA, SYSTEM (the runner label) and PART (1..PARTS) in the test
 # job; SOURCE_URL and SOURCE_TOKEN for `fetch` only; GITHUB_EVENT_PATH for
-# `plan`.
+# `plan`; ASKED_PARTS and TEST_RESULT for `summary`.
 # Exit codes: 0 success, 1 a failed check (::error:: line). Works with bash 3.2
 # and with Git Bash on Windows.
 
@@ -60,8 +83,15 @@ py="$here/../py"
 readonly SOURCE_USER=spectrafit-v2-build-insider
 readonly SYSTEMS='windows-latest macos-latest'
 readonly PARTS=8
+# The slowest test seen on these runners took 505 s.
+readonly TEST_LIMIT=900
+# Seconds for each pass. The slowest passes seen took 23 min (parallel) and 3 min (serial); the
+# job ends after 90 min, and fetching, installing and sealing need about 5.
+readonly LIMIT_PARALLEL=2700
+readonly LIMIT_GROUPS=960
+readonly LIMIT_SERIAL=960
 readonly MARKS='not fuzz and not replay and not nightly'
-readonly KEYS='collected tests failures errors skipped pytest_exit'
+readonly KEYS='uncollected collected tests failures errors skipped pytest_exit'
 
 check_part() {
     case " $SYSTEMS " in
@@ -119,12 +149,44 @@ check_deal() {
         die "the parts do not hold every test file exactly once"
 }
 
+# all_parts: print every part as SYSTEM/PART, one per line, in order.
+all_parts() {
+    local system part
+    for system in $SYSTEMS; do
+        part=1
+        while ((part <= PARTS)); do
+            printf '%s/%s\n' "$system" "$part"
+            part=$((part + 1))
+        done
+    done
+}
+
+# chosen_parts LIST: print the parts named in LIST in the order of all_parts, each once; all of them
+# when LIST is empty. Returns 1 when LIST names anything else.
+chosen_parts() {
+    local all words word
+    all=$(all_parts)
+    words=$(printf '%s' "$1" | tr -s ' \t\r\n' '\n' | sed '/^$/d')
+    [[ -n $words ]] || words=$all
+    while IFS= read -r word; do
+        grep -qxF -- "$word" <<<"$all" || return 1
+    done <<<"$words"
+    grep -xF -- "$words" <<<"$all"
+}
+
 step_plan() {
-    local sha
+    local sha parts matrix='' part
     sha=$(event_input commit)
     is_sha40 "$sha" || die "commit must be a full 40-character commit SHA"
+    parts=$(chosen_parts "$(event_input parts)") ||
+        die "parts must be empty or a list of SYSTEM/PART, such as windows-latest/6"
+    for part in $parts; do
+        matrix="$matrix,{\"system\":\"${part%/*}\",\"part\":${part#*/}}"
+    done
     recipient_check
     set_output sha "$sha"
+    set_output parts "$(printf '%s' "$parts" | tr '\n' ' ')"
+    set_output matrix "[${matrix#,}]"
     say "plan: ok"
 }
 
@@ -135,6 +197,8 @@ step_fetch() {
     cred=$(basic_auth "$SOURCE_USER" "$SOURCE_TOKEN")
     mask "$cred"
     src=$(private_dir src)
+    git init -q "$src"
+    git -C "$src" config core.autocrlf false
     fetch_at_sha "$src" "$SOURCE_URL" "$cred" "$SHA"
     [[ -f $src/uv.lock ]] || die "the project has no lock file"
     servers=$(grep -oE '[a-z+]+://[^/" ]+' "$src/uv.lock" | sort -u |
@@ -153,23 +217,52 @@ step_install() {
     say "project: installed"
 }
 
-# run_pass NAME MARKS ARG...: one pass over the files of this part; sets RC to
-# pytest's exit code, 0 when the pass selected no test.
+# run_pass NAME LIMIT MARKS ARG...: one pass over the files of this part, of at most LIMIT seconds;
+# sets RC to pytest's exit code, 0 when the pass selected no test and 124 when the limit ended it.
 run_pass() {
-    local name=$1 marks=$2
-    shift 2
+    local name=$1 limit=$2 marks=$3 unended
+    shift 3
     RC=0
-    in_project "$logs/pytest-$name.log" uv run -q pytest -p no:cacheprovider "$@" \
-        -m "$marks" "--junitxml=$logs/junit-$name.xml" "${files[@]}" || RC=$?
+    in_project "$logs/pytest-$name.log" uv run -q python -P "$py/watched_pytest.py" "$limit" \
+        "$logs/record-$name.txt" "$logs/unended-$name.txt" "$logs/junit-$name.xml" -p no:cacheprovider -v \
+        -o "faulthandler_timeout=$TEST_LIMIT" -o faulthandler_exit_on_timeout=true "$@" \
+        -m "$marks" "${files[@]}" || RC=$?
     if [[ $RC == 5 ]] && helper "$py/junit_counts.py" "$logs/junit-$name.xml" >"$logs/counts-$name.txt" &&
         [[ $(value_of tests "$logs/counts-$name.txt") == 0 ]]; then
         RC=0
     fi
     say "$SYSTEM part $PART: the $name pass exited $RC"
+    [[ $RC != 124 ]] || say "$SYSTEM part $PART: the $name pass was ended after its limit of $limit s"
+    unended=$(grep -c '' "$logs/unended-$name.txt" 2>/dev/null || true)
+    [[ ${unended:-0} == 0 ]] ||
+        say "$SYSTEM part $PART: $unended tests started and never ended (named only in the sealed file)"
+}
+
+# sort_out: read the errors pytest lists at the end of log/collect.log and split the files of this
+# part: log/uncollected.txt has those with an error, log/collectable.txt the others. Fails unless the
+# files with an error are as many as the errors pytest counts, so that an error of anything else
+# (a conftest.py, a folder) is not passed over.
+sort_out() {
+    local line file errors
+    tr -d '\r' <"$logs/collect.log" | sed -n 's/^ERROR //p' >"$logs/collect-errors.txt"
+    : >"$logs/uncollected.txt"
+    : >"$logs/collectable.txt"
+    while IFS= read -r file; do
+        while IFS= read -r line; do
+            if [[ $line == "$file" || $line == "$file - "* ]]; then
+                printf '%s\n' "$file" >>"$logs/uncollected.txt"
+                continue 2
+            fi
+        done <"$logs/collect-errors.txt"
+        printf '%s\n' "$file" >>"$logs/collectable.txt"
+    done <"$logs/files-$PART.txt"
+    errors=$(tr -d '\r' <"$logs/collect.log" | sed -nE 's/^.*tests? collected.*, ([0-9]+) errors? in .*$/\1/p' | tail -n 1)
+    uncollected=$(grep -c '' "$logs/uncollected.txt" || true)
+    is_uint "$errors" && ((uncollected > 0 && uncollected == errors))
 }
 
 step_run() {
-    local logs files=() file collected exit_code key value counts='' rc=0
+    local logs files=() file uncollected=0 collected exit_code key value counts='' rc=0
     check_part
     logs=$(private_dir log)
     check_deal
@@ -179,17 +272,34 @@ step_run() {
     ((${#files[@]} > 0)) || die "this part has no test files"
     in_project "$logs/collect.log" uv run -q pytest --collect-only -q -p no:cacheprovider \
         -m "$MARKS" "${files[@]}" || rc=$?
-    [[ $rc == 0 ]] || die "the tests could not be collected (pytest exit $rc, output only in the sealed file)"
+    if [[ $rc != 0 ]]; then
+        if [[ $rc != 2 ]] || ! sort_out; then
+            die "the tests could not be collected (pytest exit $rc, output only in the sealed file)"
+        fi
+        say "$SYSTEM part $PART: $uncollected files could not be collected (named only in the sealed file)"
+        files=()
+        while IFS= read -r file; do
+            files+=("$file")
+        done <"$logs/collectable.txt"
+    fi
+    if ((${#files[@]} == 0)); then
+        printf 'uncollected=%s\ncollected=0\ntests=0\nfailures=0\nerrors=0\nskipped=0\npytest_exit=%s\n' \
+            "$uncollected" "$rc" >"$(public_dir)/counts-$SYSTEM-$PART.txt"
+        return 0
+    fi
     helper "$py/shard.py" ids "$logs/collect.log" "$logs/ids.txt" >"$logs/counts-collected.txt" ||
         die "the collected tests could not be counted"
     collected=$(value_of collected "$logs/counts-collected.txt")
     is_uint "$collected" || die "the collected tests could not be counted"
-    run_pass parallel "$MARKS and not serial" -n auto --dist loadgroup
+    run_pass parallel "$LIMIT_PARALLEL" "$MARKS and not serial and not xdist_group" -n auto --dist load
     exit_code=$RC
-    run_pass serial "$MARKS and serial"
+    run_pass groups "$LIMIT_GROUPS" "$MARKS and not serial and xdist_group" -n auto --dist loadgroup --max-worker-restart=0
+    [[ $exit_code != 0 ]] || exit_code=$RC
+    run_pass serial "$LIMIT_SERIAL" "$MARKS and serial"
     [[ $exit_code != 0 ]] || exit_code=$RC
     {
-        helper "$py/junit_merge.py" "$logs/junit.xml" "$logs/junit-parallel.xml" "$logs/junit-serial.xml" \
+        helper "$py/junit_merge.py" "$logs/junit.xml" "$logs/junit-parallel.xml" "$logs/junit-groups.xml" \
+            "$logs/junit-serial.xml" \
             >>"$logs/helper.log" && helper "$py/junit_counts.py" "$logs/junit.xml" >"$logs/counts.txt"
     } || printf 'tests=0\nfailures=0\nerrors=1\nskipped=0\n' >"$logs/counts.txt"
     for key in tests failures errors skipped; do
@@ -197,7 +307,7 @@ step_run() {
         is_uint "$value" || die "the counts of the run are malformed"
         counts="$counts$key=$value"$'\n'
     done
-    printf 'collected=%s\n%spytest_exit=%s\n' "$collected" "$counts" "$exit_code" \
+    printf 'uncollected=%s\ncollected=%s\n%spytest_exit=%s\n' "$uncollected" "$collected" "$counts" "$exit_code" \
         >"$(public_dir)/counts-$SYSTEM-$PART.txt"
 }
 
@@ -222,7 +332,7 @@ part_line() {
         is_uint "$value" || { say "$name: malformed counts"; return 1; }
         line="$line, $key $value"
     done
-    if [[ $(value_of collected "$file") == 0 || $(value_of failures "$file") != 0 ||
+    if [[ $(value_of uncollected "$file") != 0 || $(value_of collected "$file") == 0 || $(value_of failures "$file") != 0 ||
         $(value_of errors "$file") != 0 || $(value_of pytest_exit "$file") != 0 ||
         $(value_of tests "$file") != "$(value_of collected "$file")" ]]; then
         say "$name: RED${line}"
@@ -238,23 +348,33 @@ step_verdict() {
 }
 
 step_summary() {
-    local dir=${1:-} system part red total=0 bad=0
+    local dir=${1:-} asked system name key count red total bad=0 number=0
     [[ -d $dir ]] || die "usage: systems.sh summary DIR"
+    [[ -n ${ASKED_PARTS:-} ]] || die "the plan job published no list of parts"
+    asked=$(chosen_parts "$ASKED_PARTS") || die "the plan job published no valid list of parts"
     for system in $SYSTEMS; do
         red=0
-        part=1
-        while ((part <= PARTS)); do
-            part_line "$system part $part" "$dir/counts-$system-$part.txt" || red=$((red + 1))
-            part=$((part + 1))
+        count=0
+        for name in $asked; do
+            [[ ${name%/*} == "$system" ]] || continue
+            count=$((count + 1))
+            part_line "$system part ${name#*/}" "$dir/counts-$system-${name#*/}.txt" || red=$((red + 1))
         done
+        [[ $count != 0 ]] || continue
         for key in $KEYS; do
             total=$(cat "$dir/counts-$system-"*.txt 2>/dev/null | tr -d '\r' |
                 awk -F= -v key="$key" '$1 == key { n += $2 } END { print n + 0 }') || total=0
             [[ $key == pytest_exit ]] || say "$system: $key $total"
         done
-        summary "$system: $((PARTS - red)) of $PARTS parts green"
+        summary "$system: $((count - red)) of $count parts green"
         bad=$((bad + red))
+        number=$((number + count))
     done
+    total=$(all_parts | grep -c '')
+    if [[ $number != "$total" ]]; then
+        say "only $number of $total parts were asked for"
+        summary "only $number of $total parts were asked for"
+    fi
     [[ $bad == 0 ]] || die "$bad parts are red or lost"
     [[ ${TEST_RESULT:-} == success ]] || die "the counts are green, but not every test job ended well"
     say "verdict: pass"

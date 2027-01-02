@@ -1,11 +1,17 @@
-name: Wheel on three systems
+name: Project jobs at one commit
 
-# Runs the downstream project's own job `wheel` at one commit on Linux, macOS
-# and Windows. Steps are scripts/wheel/wheel.sh; its header has the details.
-# The public log has step numbers and exit codes only; the output is uploaded
-# sealed with age and kept 3 days. No package or source is uploaded or cached.
-# Input: a full commit SHA, read from the event file.
-# Secrets: INSIDER_REPO_URL, INSIDER_TOKEN (read_repository), fetch step only.
+# Runs the jobs of the downstream project's own test workflow at one commit:
+# only its job `wheel` on Linux, macOS and Windows, or all of them, each run on
+# a runner of its own. The jobs are read from the commit itself. Steps are
+# scripts/wheel/wheel.sh; its header has the details.
+# The public log has step numbers, exit codes and counts of tests only; the
+# output is uploaded sealed with age and kept 3 days. No package or source is
+# uploaded or cached.
+# Inputs: a full commit SHA, and `wheel` or `all`, read from the event file.
+# The name of a run holds both, so that a run can be found for its commit.
+# Secrets: INSIDER_REPO_URL, INSIDER_TOKEN (read_repository), fetch steps only.
+
+run-name: ${{ inputs.jobs }} jobs at ${{ inputs.commit }}
 
 on:
   workflow_dispatch:
@@ -14,6 +20,12 @@ on:
         description: Full 40-character commit SHA of the downstream project
         required: true
         type: string
+      jobs:
+        description: The job wheel only, or all jobs
+        required: false
+        default: wheel
+        type: choice
+        options: [wheel, all]
 
 permissions:
   contents: read
@@ -33,6 +45,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.plan.outputs.sha }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    env:
+      SYSTEM: ubuntu-latest
     steps:
       - name: Check out the scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -41,19 +56,37 @@ jobs:
       - name: Check the input
         id: plan
         run: scripts/wheel/wheel.sh plan
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Fetch the project
+        env:
+          SHA: ${{ steps.plan.outputs.sha }}
+          SOURCE_URL: ${{ secrets.INSIDER_REPO_URL }}
+          SOURCE_TOKEN: ${{ secrets.INSIDER_TOKEN }}
+        run: scripts/wheel/wheel.sh fetch
+      - name: List the runs of its jobs
+        id: matrix
+        env:
+          JOBS: ${{ steps.plan.outputs.jobs }}
+        run: scripts/wheel/wheel.sh matrix
 
-  wheel:
-    name: wheel ${{ matrix.system }}
+  run:
+    name: ${{ matrix.title }}
     needs: plan
     strategy:
       fail-fast: false
       matrix:
-        system: [ubuntu-latest, macos-latest, windows-latest]
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.system }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.minutes }}
     env:
       SHA: ${{ needs.plan.outputs.sha }}
       SYSTEM: ${{ matrix.system }}
+      JOB_NAME: ${{ matrix.job }}
+      JOB_ROW: ${{ matrix.row }}
     steps:
       # Bash cannot run scripts with the CRLF line ends that Git on Windows writes.
       - name: Keep the line ends of the scripts
@@ -74,16 +107,21 @@ jobs:
         with:
           version: "0.14.0"
           enable-cache: false
-      - name: Fetch the project and read its job
-        id: fetch
+      - name: Install Node.js
+        if: matrix.node
+        run: scripts/ci/install-node.sh
+      - name: Fetch the project
         env:
           SOURCE_URL: ${{ secrets.INSIDER_REPO_URL }}
           SOURCE_TOKEN: ${{ secrets.INSIDER_TOKEN }}
         run: scripts/wheel/wheel.sh fetch
-      - name: Run the job (exit codes only)
+      - name: Read its job
+        id: read
+        run: scripts/wheel/wheel.sh read
+      - name: Run the job (exit codes and counts only)
         run: scripts/wheel/wheel.sh job
       - name: Help pages (exit code only)
-        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.job == 'wheel' && steps.read.outcome == 'success' }}
         run: scripts/wheel/wheel.sh help
       - name: Seal the log
         if: always()
@@ -92,7 +130,24 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: log-wheel-${{ matrix.system }}.age
-          path: ${{ runner.temp }}/public/log-wheel-${{ matrix.system }}.age
+          name: log-${{ matrix.job }}-${{ matrix.row }}-${{ matrix.system }}.age
+          path: ${{ runner.temp }}/public/log-${{ matrix.job }}-${{ matrix.row }}-${{ matrix.system }}.age
           if-no-files-found: error
           retention-days: 3
+
+  summary:
+    name: summary
+    needs: [plan, run]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every run must have passed
+        env:
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+          RUN_RESULT: ${{ needs.run.result }}
+        run: scripts/wheel/wheel.sh summary
