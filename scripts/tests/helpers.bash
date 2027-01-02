@@ -7,6 +7,9 @@
 #                                  under scripts/lib without ".sh"; FUNCTION
 #                                  may also be a function defined in the test
 #                                  file and exported with `export -f`
+#   needs_yaml                     skip the test without PyYAML, except in a
+#                                  Linux job, whose Python brings it: there
+#                                  the test has to run
 
 ROOT=$(cd "$BATS_TEST_DIRNAME/../.." && pwd)
 export ROOT
@@ -20,4 +23,8 @@ in_lib() {
         for n in "${names[@]}"; do . "$ROOT/scripts/lib/$n.sh"; done
         "$@"
     ' _ "$libs" "$@"
+}
+
+needs_yaml() {
+    [[ -n ${CI:-} && $(uname -s) == Linux ]] || python3 -c 'import yaml' 2>/dev/null || skip "PyYAML is not installed"
 }
