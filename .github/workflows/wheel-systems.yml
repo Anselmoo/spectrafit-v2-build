@@ -74,7 +74,7 @@ jobs:
         run: scripts/wheel/wheel.sh matrix
 
   run:
-    name: ${{ matrix.job }} ${{ matrix.row }} ${{ matrix.system }}
+    name: ${{ matrix.title }}
     needs: plan
     strategy:
       fail-fast: false

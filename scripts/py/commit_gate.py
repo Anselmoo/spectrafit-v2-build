@@ -14,7 +14,9 @@ code 1) otherwise:
   that the test workflow of this commit needs. They are worked out here from the commit in
   REPOSITORY (`wheel_job.runs_of`) and not taken from the run
 - the run TESTS of ``tests-systems.yml`` has a passed job for every part on both systems. There is
-  no list of accepted failures. ``--own-jobs-only`` leaves this run out, and the answer says so
+  no list of accepted failures. ``--own-jobs-only`` leaves this run out. The answer then says whether
+  the commit's own jobs hold these tests, which is so when every job that runs pytest on Linux has a
+  job with the same steps and the same parts on both systems
 
 With ``-- COMMAND...`` the command is run after a YES and never otherwise; its exit code is then the
 one of this program. So a step that makes the commit public can be put behind the question.
@@ -69,7 +71,58 @@ def output_of(*command: str) -> str:
     return done.stdout.decode("utf-8")
 
 
-def wanted_jobs(source: Path, commit: str) -> set[str]:
+def without_system(job: dict) -> list[list[tuple[str, str]]]:
+    """List the runs of a job by what sets them apart beside the system.
+
+    Args:
+        job: The job.
+
+    Returns:
+        The values of its matrix for each run, sorted, without those its runner label takes.
+    """
+    used = {match[2] for match in wheel_job.EXPRESSION.finditer(job["runs-on"])}
+    return sorted(sorted(p for p in row.items() if p[0] not in used) for row in wheel_job.rows_of(job))
+
+
+def tests_everywhere(workflow: dict) -> bool:
+    """Tell whether the workflow runs the tests of Linux on the two other systems too.
+
+    Args:
+        workflow: The parsed workflow.
+
+    Returns:
+        Whether every job on Linux that runs pytest has a job with the same steps and the same
+        parts on both systems. A condition of a step is part of it.
+    """
+
+    def on(job: dict, system: str) -> dict:
+        rows = [
+            row
+            for row in wheel_job.rows_of(job)
+            if wheel_job.fill(job["runs-on"], {"matrix": row, "env": {}}) == system
+        ]
+        return {**job, "strategy": {"matrix": {"include": rows}}} if rows else {}
+
+    jobs = [job for name, job in workflow["jobs"].items() if name != wheel_job.CLOSING]
+    linux = [
+        part
+        for job in jobs
+        if (part := on(job, "ubuntu-latest"))
+        and any(re.search(r"\bpytest\b", step.get("run", "")) for step in job["steps"])
+    ]
+    return bool(linux) and all(
+        any(
+            (part := on(other, system))
+            and part["steps"] == job["steps"]
+            and without_system(part) == without_system(job)
+            for other in jobs
+        )
+        for job in linux
+        for system in SYSTEMS
+    )
+
+
+def wanted_jobs(source: Path, commit: str) -> tuple[set[str], bool]:
     """Work out from the commit which jobs the run of its test workflow must have.
 
     Args:
@@ -77,13 +130,13 @@ def wanted_jobs(source: Path, commit: str) -> set[str]:
         commit: The commit.
 
     Returns:
-        The names of the jobs as ``wheel-systems.yml`` writes them.
+        The names of the jobs as ``wheel-systems.yml`` writes them, and `tests_everywhere`.
     """
     git = ("git", "-C", str(source))
     listed = output_of(*git, "ls-tree", "--name-only", commit, ".github/workflows/").splitlines()
     texts = [output_of(*git, "show", f"{commit}:{path}") for path in listed if path.endswith(".yml")]
-    runs = wheel_job.runs_of(wheel_job.read_workflow(texts), "all")
-    return {f"{run['job']} {run['row']} {run['system']}" for run in runs}
+    workflow = wheel_job.read_workflow(texts)
+    return {str(run["title"]) for run in wheel_job.runs_of(workflow, "all")}, tests_everywhere(workflow)
 
 
 def run_faults(number: str, wanted: dict[str, str], jobs: set[str]) -> list[str]:
@@ -116,11 +169,12 @@ def run_faults(number: str, wanted: dict[str, str], jobs: set[str]) -> list[str]
     return faults
 
 
-def check(options: argparse.Namespace) -> list[str]:
+def check(options: argparse.Namespace, jobs: set[str]) -> list[str]:
     """Check the commit.
 
     Args:
         options: The command line.
+        jobs: The jobs that its own test workflow needs.
 
     Returns:
         What speaks against it.
@@ -131,7 +185,7 @@ def check(options: argparse.Namespace) -> list[str]:
             "displayTitle": f"all jobs at {options.commit}",
             "headSha": options.tools,
         },
-        wanted_jobs(options.source, options.commit),
+        jobs,
     )
     if options.own_jobs_only:
         return faults
@@ -171,7 +225,8 @@ def main(argv: list[str]) -> int:
     if place < len(argv) and not command:
         parser.error("there is no command after --")
     try:
-        faults = check(options)
+        jobs, everywhere = wanted_jobs(options.source, options.commit)
+        faults = check(options, jobs)
     except (NoAnswerError, wheel_job.UnknownFormError, ValueError, KeyError, TypeError) as error:
         print(f"NO ANSWER: {type(error).__name__}: {error}", file=sys.stderr)
         return 2
@@ -180,7 +235,8 @@ def main(argv: list[str]) -> int:
         return 1
     print(f"YES: {options.commit} has passed its checks here", flush=True)
     if options.own_jobs_only:
-        print("not asked for: the tests on two systems", flush=True)
+        said = "its own jobs hold them, all passed" if everywhere else "not asked for"
+        print(f"the tests on macOS and Windows: {said}", flush=True)
     return subprocess.run(command, check=False).returncode if command else 0
 
 

@@ -84,11 +84,49 @@ refused() {
     [ "$status" -eq 2 ]
     rm "$GH/2.json"
     gate --own-jobs-only
-    [[ $status -eq 0 && $output == *"not asked for: the tests on two systems"* ]] || false
+    [[ $status -eq 0 && $output == *"the tests on macOS and Windows: not asked for"* ]] || false
     jobs_run "all jobs at $SHA" success failure
     gate --own-jobs-only -- touch "$SENT"
     [ "$status" -eq 1 ]
     [ ! -e "$SENT" ]
+}
+
+# everywhere OS STEPS: the commit gets tests on Linux and, in a job of its own
+# with STEPS, on the systems OS; the run of its jobs has them all.
+everywhere() {
+    local system jobs=()
+    cat >"$SOURCE/.github/workflows/tests.yml" <<YAML
+jobs:
+  test: { runs-on: ubuntu-latest, timeout-minutes: 5, strategy: { matrix: { part: [1, 2] } }, steps: &steps [{ run: pytest }] }
+  others: { runs-on: "\${{ matrix.os }}", timeout-minutes: 5, strategy: { matrix: { os: [$1], part: [1, 2] } }, steps: $2 }
+  wheel: { runs-on: macos-latest, timeout-minutes: 5, steps: [{ run: echo }] }
+  all-checks: { needs: [test, others, wheel], steps: [{ run: echo }] }
+YAML
+    git commit -q --no-gpg-sign --allow-empty -am x
+    SHA=$(git rev-parse HEAD)
+    for system in ${1//,/ }; do
+        jobs+=("others part 1 $system=success" "others part 2 $system=${3:-success}")
+    done
+    told 1 "all jobs at $SHA" success "test part 1 ubuntu-latest=success" \
+        "test part 2 ubuntu-latest=success" "wheel 1 macos-latest=success" "${jobs[@]}" summary=success
+}
+
+@test "own jobs only: the answer says when the commit itself tests macOS and Windows" {
+    everywhere macos-latest,windows-latest '*steps'
+    gate --own-jobs-only
+    [[ $status -eq 0 && $output == *"the tests on macOS and Windows: its own jobs hold them, all passed"* ]] || false
+    everywhere macos-latest,windows-latest '*steps' failure
+    gate --own-jobs-only
+    [[ $status -eq 1 && $output == *"the job 'others part 2 windows-latest' is 'failure'"* && $output != *"hold them"* ]] || false
+}
+
+@test "own jobs only: one system, or other steps, are not the same tests" {
+    everywhere macos-latest '*steps'
+    gate --own-jobs-only
+    [[ $status -eq 0 && $output == *"the tests on macOS and Windows: not asked for"* ]] || false
+    everywhere macos-latest,windows-latest '[{ run: pytest --collect-only }]'
+    gate --own-jobs-only
+    [[ $status -eq 0 && $output == *"the tests on macOS and Windows: not asked for"* ]] || false
 }
 
 @test "no: a run for another commit, with the wheel job only, or of other workflows" {

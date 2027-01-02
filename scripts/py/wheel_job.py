@@ -9,7 +9,8 @@ Usage:
 The jobs are those of the one workflow in SOURCE that has a job ``wheel``.
 
 ``matrix`` prints one line of JSON, the list of the runs that the jobs need: each has ``job``, ``row``
-(1, 2, ... within the job), ``system`` (the runner label), ``minutes`` (the time limit of the job
+(1, 2, ... within the job), ``system`` (the runner label), ``title`` (its name on the run page, such
+as ``test part 3 ubuntu-latest``; no two are the same), ``minutes`` (the time limit of the job
 and `MARGIN` for fetching and sealing) and ``node`` (whether it asks for Node.js). ``all`` takes
 every job but the closing one, ``all-checks``, which only waits for the others: it has to wait for
 each of them, so that no job is passed over.
@@ -38,6 +39,7 @@ Standard error and the output of ``help`` may quote private source: callers keep
 public log. ``matrix`` and ``steps`` need PyYAML. Exit code 2: usage error.
 """
 
+import itertools
 import json
 import re
 import subprocess
@@ -59,6 +61,8 @@ MARGIN = 15
 ALWAYS = "${{ !cancelled() }}"
 JOB_NAME = re.compile(r"[a-z][a-z0-9-]*")
 SYSTEMS = {"ubuntu-latest": "Linux", "macos-latest": "macOS", "windows-latest": "Windows"}
+PLAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+"""A name or a value of a matrix that may stand in the name of a run."""
 EXPRESSION = re.compile(r"\$\{\{\s*(env|matrix)\.(\w+)\s*\}\}")
 CONDITION = re.compile(r"runner\.os == '(\w+)'")
 COMMAND_ROW = re.compile(r"^(?:[^\w\s] |  )([a-z][a-z0-9-]*)\s{2,}")
@@ -111,22 +115,48 @@ def rows_of(job: dict) -> list[dict[str, str]]:
         job: The job.
 
     Returns:
-        The tables; a single empty one for a job without a matrix.
+        The tables; a single empty one for a job without a matrix. Of several lists every combination,
+        the values of the last name changing fastest, as GitHub does.
 
     Raises:
-        UnknownFormError: If the matrix is neither a list ``include`` nor a list of one name.
+        UnknownFormError: If the matrix is neither only a list ``include`` nor lists of plain values.
     """
     if "strategy" not in job:
         return [{}]
     only_keys(job["strategy"], {"fail-fast", "matrix"})
     matrix = job["strategy"]["matrix"]
-    if len(matrix) != 1:
-        raise UnknownFormError(f"a matrix of {len(matrix)} names")
-    ((name, values),) = matrix.items()
-    if not isinstance(values, list) or not values:
+    if not matrix or not all(isinstance(values, list) and values for values in matrix.values()):
         raise UnknownFormError("a matrix without a list")
-    rows = values if name == "include" else [{name: value} for value in values]
+    if "exclude" in matrix or ("include" in matrix and len(matrix) != 1):
+        raise UnknownFormError("a matrix that adds or leaves out combinations")
+    if "include" in matrix:
+        rows = matrix["include"]
+    else:
+        rows = [dict(zip(matrix, row, strict=True)) for row in itertools.product(*matrix.values())]
+        if not all(PLAIN.fullmatch(str(word)) for row in rows for pair in row.items() for word in pair):
+            raise UnknownFormError("a name or a value of a matrix")
+    if not all(type(value) in {str, int} for row in rows for value in row.values()):
+        raise UnknownFormError("a value of a matrix that is no text and no whole number")
     return [{key: str(value) for key, value in row.items()} for row in rows]
+
+
+def title_of(name: str, job: dict, row: dict[str, str], number: int, system: str) -> str:
+    """Name a run: the job, what sets it apart from the others on its system, and the system.
+
+    Args:
+        name: The job.
+        job: Its table.
+        row: The values of its matrix for this run.
+        number: The row, from 1, which stands for a run that no value sets apart.
+        system: The runner label.
+
+    Returns:
+        The name.
+    """
+    used = {match[2] for match in EXPRESSION.finditer(job["runs-on"])}
+    listed = "strategy" in job and "include" not in job["strategy"]["matrix"]
+    words = [f"{key} {value}" for key, value in row.items() if key not in used] if listed else []
+    return " ".join([name, *(words or [str(number)]), system])
 
 
 def runs_of(workflow: dict, chosen: str) -> list[dict[str, object]]:
@@ -141,7 +171,7 @@ def runs_of(workflow: dict, chosen: str) -> list[dict[str, object]]:
 
     Raises:
         UnknownFormError: If a job is not in a form this program understands, or the closing job
-            does not wait for every other one.
+            does not wait for every other one, or two runs have one name.
     """
     jobs = workflow["jobs"]
     names = [name for name in jobs if name != CLOSING] if chosen == "all" else [chosen]
@@ -163,10 +193,13 @@ def runs_of(workflow: dict, chosen: str) -> list[dict[str, object]]:
                     "job": name,
                     "row": number,
                     "system": system,
+                    "title": title_of(name, job, row, number, system),
                     "minutes": int(job["timeout-minutes"]) + MARGIN,
                     "node": any(action.startswith("actions/setup-node@") for action in uses),
                 }
             )
+    if len({run["title"] for run in runs}) != len(runs):
+        raise UnknownFormError("two runs of the same name")
     return runs
 
 

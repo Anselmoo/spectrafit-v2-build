@@ -206,7 +206,7 @@ EOF
     project '[test, wheel]'
     job_py matrix "$SOURCE" all
     [ "$status" -eq 0 ]
-    [ "$output" = '[{"job":"test","row":1,"system":"ubuntu-latest","minutes":75,"node":true},{"job":"test","row":2,"system":"ubuntu-latest","minutes":75,"node":true},{"job":"wheel","row":1,"system":"macos-latest","minutes":35,"node":false},{"job":"wheel","row":2,"system":"windows-latest","minutes":35,"node":false}]' ]
+    [ "$output" = '[{"job":"test","row":1,"system":"ubuntu-latest","title":"test part 1 ubuntu-latest","minutes":75,"node":true},{"job":"test","row":2,"system":"ubuntu-latest","title":"test part 2 ubuntu-latest","minutes":75,"node":true},{"job":"wheel","row":1,"system":"macos-latest","title":"wheel 1 macos-latest","minutes":35,"node":false},{"job":"wheel","row":2,"system":"windows-latest","title":"wheel 2 windows-latest","minutes":35,"node":false}]' ]
     job_py matrix "$SOURCE" wheel
     [[ $status -eq 0 && $output != *'"job":"test"'* ]] || false
     project '[wheel]'
@@ -230,6 +230,91 @@ EOF
     [ "$status" -eq 4 ]
     job_py steps "$SOURCE" ubuntu-latest "$out" wheel 1
     [ "$status" -eq 4 ]
+}
+
+# A project in which the tests run with the same steps on Linux and, by a matrix
+# of the lists MATRIX, on two other systems.
+project_everywhere() {
+    project '[test, wheel]'
+    cat >"$SOURCE/.github/workflows/tests.yml" <<EOF
+defaults: { run: { shell: bash } }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy: { matrix: { part: [1, 2] } }
+    env: { PART: "\${{ matrix.part }}", ONLY_LINUX: "1" }
+    steps: &steps
+      - if: runner.os == 'Linux'
+        run: echo install
+      - run: pytest
+  wheel: { runs-on: ubuntu-latest, timeout-minutes: 5, steps: [{ run: echo }] }
+  others:
+    runs-on: \${{ matrix.os }}
+    timeout-minutes: 90
+    strategy: { matrix: $1 }
+    env: { PART: "\${{ matrix.part }}" }
+    steps: *steps
+  all-checks: { needs: [test, wheel, others], steps: [{ run: echo }] }
+EOF
+}
+
+@test "matrix: of two lists every combination, each with a name of its own" {
+    needs_yaml
+    project_everywhere '{ os: [macos-latest, windows-latest], part: [1, 2] }'
+    job_py matrix "$SOURCE" all
+    [ "$status" -eq 0 ]
+    [ "$(grep -o '"title":"others[^"]*"' <<<"$output" | cut -d'"' -f4 | tr '\n' ,)" = \
+        "others part 1 macos-latest,others part 2 macos-latest,others part 1 windows-latest,others part 2 windows-latest," ]
+    [[ $output == *'"row":4,"system":"windows-latest","title":"others part 2 windows-latest","minutes":105,'* ]] || false
+}
+
+@test "steps: shared steps get the values, conditions and environment of their own job" {
+    needs_yaml
+    local out="$BATS_TEST_TMPDIR/out"
+    project_everywhere '{ os: [macos-latest, windows-latest], part: [1, 2] }'
+    job_py steps "$SOURCE" windows-latest "$out" others 4
+    [ "$status" -eq 0 ]
+    [ "$(tr '\n' , <"$out/plan.txt")" = "1 other,2 run," ]
+    [ "$(cat "$out/env.txt")" = PART=2 ]
+    [ "$(cat "$out/minutes.txt")" = 90 ]
+    [[ $(cat "$out/2.sh") == pytest && $(tr -dc '\r' <"$out/2.sh" | wc -c) -eq 0 ]] || false
+    job_py steps "$SOURCE" ubuntu-latest "$out" test 2
+    [ "$(tr '\n' , <"$out/plan.txt")" = "1 run,2 run," ]
+    grep -qx ONLY_LINUX=1 "$out/env.txt"
+    job_py steps "$SOURCE" macos-latest "$out" others 4
+    [ "$status" -eq 4 ]
+}
+
+@test "matrix: a form that GitHub would read in another way is refused" {
+    needs_yaml
+    local form
+    for form in '{ os: [macos-latest], part: [1], exclude: [{ part: 1 }] }' \
+        '{ os: [macos-latest], include: [{ part: 1 }] }' \
+        '{ os: [macos-latest], part: [[1, 2]] }' \
+        '{ os: [macos-latest], part: [1, 1] }' \
+        '{ os: [macos-latest], part: [true] }' \
+        '{ os: [macos-latest], part: [1.10] }' \
+        '{ os: [macos-latest], part: ["a b"] }' \
+        '{ os: [macos-latest], part: [] }' \
+        '{ os: [macos-latest], part: "${{ fromJSON(1) }}" }' \
+        '{ os: [freebsd-latest], part: [1] }' '{}'; do
+        project_everywhere "$form"
+        job_py matrix "$SOURCE" all
+        echo "$form: $status"
+        [ "$status" -eq 4 ]
+    done
+}
+
+@test "job: a test file that cannot be loaded makes the part red" {
+    python3 -c 'import pytest' 2>/dev/null || skip "pytest is not installed"
+    printf 'import no_such_module\n' >"$RUNNER_TEMP/private/src/test_bad.py"
+    printf 'def test_good():\n    pass\n' >"$RUNNER_TEMP/private/src/test_good.py"
+    printf '1 run\n' >"$STEPS/plan.txt"
+    printf 'python3 -m pytest -p no:cacheprovider test_bad.py test_good.py\n' >"$STEPS/1.sh"
+    wheel job
+    [ "$status" -eq 1 ]
+    [[ ${lines[0]} == "step 1 of 1: exit 2, "*"tests: 1 error" && $output != *no_such_module* ]] || false
 }
 
 @test "steps: a job with a key this program does not know is refused" {
