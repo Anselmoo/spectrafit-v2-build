@@ -17,6 +17,7 @@ runner are encrypted to the owner's key (`keys/results.age.pub`).
 | `install-systems.yml` | one published version of the downstream project installed with pip on Linux, macOS and Windows, on demand |
 | `speed.yml` | core's speed next to its last release, lmfit and SciPy, under neutral letters, on demand; `cases: hard` uses difficult fits made on the spot |
 | `checks.yml` | shellcheck and bats for `scripts/` |
+| `review.yml` | a review of each pull request by Claude; it advises and blocks no merge |
 
 Inputs and required secrets are documented in each workflow's header.
 
