@@ -24,7 +24,8 @@ YAML
     git commit -q --no-gpg-sign -m x
     SHA=$(git rev-parse HEAD)
     # shellcheck disable=SC2016 # expanded by the stub
-    printf '#!/bin/sh\n[ "$1 $2" = "run view" ] && cat "$GH/$3.json"\n' >"$BATS_TEST_TMPDIR/bin/gh"
+    printf '#!/bin/sh\n[ "$1 $2" = "run view" ] || exit 1\n[ "$6" != --attempt ] || set -- "$1" "$2" "$3-$7"\ncat "$GH/$3.json"\n' \
+        >"$BATS_TEST_TMPDIR/bin/gh"
     chmod +x "$BATS_TEST_TMPDIR/bin/gh"
     jobs_run "all jobs at $SHA" success
     tests_run "tests on two systems at $SHA" success
@@ -74,9 +75,34 @@ refused() {
     gate --tests-run 2 -- sh -c 'echo sent; exit 7'
     [ "$status" -eq 7 ]
     [[ $output == *"YES: $SHA"*sent ]] || false
-    sed -i.old 's/"attempt": 1/"attempt": 2/' "$GH/2.json"
-    gate --tests-run 2
-    [[ $status -eq 0 && $output == *"note: run 2 is attempt 2"* ]] || false
+}
+
+# again CONCLUSION: the run of the jobs is a third attempt. Its lint job failed
+# in the first, its wheel job was cancelled in the second and ends as CONCLUSION.
+again() {
+    told 1-1 "all jobs at $SHA" failure "lint 1 ubuntu-latest=failure" "wheel 1 macos-latest=success" summary=failure
+    told 1-2 "all jobs at $SHA" failure "lint 1 ubuntu-latest=success" "wheel 1 macos-latest=cancelled" summary=failure
+    told 1 "all jobs at $SHA" "$1" "lint 1 ubuntu-latest=success" "wheel 1 macos-latest=$1" "summary=$1"
+    sed -i.old 's/"attempt": 1/"attempt": 3/' "$GH/1.json"
+}
+
+@test "a repeated run: the last attempt counts, and the jobs that needed it are named" {
+    again success
+    gate --own-jobs-only
+    [[ $status -eq 0 && $output == *"note: run 1 is attempt 3"*"YES: $SHA"* ]] || false
+    [[ $output == *"the job 'lint 1 ubuntu-latest' was 'failure' in attempt 1"* ]] || false
+    [[ $output == *"the job 'wheel 1 macos-latest' was 'cancelled' in attempt 2"* ]] || false
+    [ "$(grep -c ' in attempt ' <<<"$output")" -eq 2 ]
+    again failure
+    refused "the job 'wheel 1 macos-latest' is 'failure'"
+}
+
+@test "a repeated run: an earlier attempt that cannot be read is no yes" {
+    again success
+    rm "$GH/1-2.json"
+    gate --own-jobs-only -- touch "$SENT"
+    [ "$status" -eq 2 ]
+    [ ! -e "$SENT" ]
 }
 
 @test "own jobs only: it has to be said, and the answer says it" {

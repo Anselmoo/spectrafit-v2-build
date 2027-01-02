@@ -21,9 +21,11 @@ code 1) otherwise:
 With ``-- COMMAND...`` the command is run after a YES and never otherwise; its exit code is then the
 one of this program. So a step that makes the commit public can be put behind the question.
 
-Runs are only read, with ``gh``. A run that was repeated counts as its last attempt has it; the
-answer says so, because a test that passes only the second time is worth a look. The closing job of
-the test workflow is read for what it waits for, and not run.
+Runs are only read, with ``gh``. When a job is red through the runner and not through the commit, it
+can be repeated alone (``gh run rerun ID --failed``); open its sealed log first, since the repeated job
+uploads one of the same name. A repeated run counts as its last attempt has it, and the answer names every job that did
+not pass in an earlier one, because a test that passes only the second time is worth a look. The closing
+job of the test workflow is read for what it waits for, and not run.
 
 Needs Python 3.11 or newer, ``git``, ``gh`` and PyYAML. Exit code 2: usage error, or a question that
 could not be asked; that is no YES either.
@@ -139,6 +141,30 @@ def wanted_jobs(source: Path, commit: str) -> tuple[set[str], bool]:
     return {str(run["title"]) for run in wheel_job.runs_of(workflow, "all")}, tests_everywhere(workflow)
 
 
+def earlier_failures(number: str, last: int) -> list[str]:
+    """Name the jobs of a run that needed a further attempt.
+
+    GitHub gives each job of a repeated run the number of the last attempt, also one that it only
+    carried over. So every earlier attempt is read for what did not pass in it.
+
+    Args:
+        number: The id of the run.
+        last: The number of its last attempt.
+
+    Returns:
+        One line for each job and attempt, without the job ``summary``, which only follows the others.
+    """
+    found = []
+    for attempt in range(1, last):
+        command = ("gh", "run", "view", number, "-R", REPOSITORY, "--attempt", str(attempt), "--json", "jobs")
+        found += [
+            f"note: run {number}: the job {job['name']!r} was {job['conclusion']!r} in attempt {attempt}"
+            for job in sorted(json.loads(output_of(*command))["jobs"], key=lambda job: job["name"])
+            if job["conclusion"] != "success" and job["name"] != "summary"
+        ]
+    return found
+
+
 def run_faults(number: str, wanted: dict[str, str], jobs: set[str]) -> list[str]:
     """Check one run.
 
@@ -154,6 +180,8 @@ def run_faults(number: str, wanted: dict[str, str], jobs: set[str]) -> list[str]
     told = json.loads(output_of("gh", "run", "view", number, "-R", REPOSITORY, "--json", FIELDS))
     if told["attempt"] != 1:
         print(f"note: run {number} is attempt {told['attempt']}; look at what failed before")
+        for line in earlier_failures(number, told["attempt"]):
+            print(line)
     wanted = {"event": "workflow_dispatch", "status": "completed", "conclusion": "success", **wanted}
     faults = [
         f"run {number}: its {key} is {told[key]!r}, not {value!r}"
