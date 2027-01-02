@@ -289,6 +289,7 @@ EOF
 @test "matrix: a form that GitHub would read in another way is refused" {
     needs_yaml
     local form
+    # shellcheck disable=SC2016 # GitHub's own ${{ }}, not the shell's
     for form in '{ os: [macos-latest], part: [1], exclude: [{ part: 1 }] }' \
         '{ os: [macos-latest], include: [{ part: 1 }] }' \
         '{ os: [macos-latest], part: [[1, 2]] }' \
